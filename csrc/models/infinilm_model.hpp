@@ -11,6 +11,24 @@
 #include <vector>
 
 namespace infinilm {
+struct DeepSeekV4Input {
+    infinicore::Tensor swa_indices;
+    infinicore::Tensor swa_topk_lengths;
+    infinicore::Tensor raw_out_loc;
+    infinicore::Tensor page_table;
+    infinicore::Tensor c4_out_loc;
+    infinicore::Tensor c4_positions;
+    infinicore::Tensor c4_topk_lengths_raw;
+    infinicore::Tensor c4_sparse_topk_lengths;
+    infinicore::Tensor c128_out_loc;
+    infinicore::Tensor c128_positions;
+    infinicore::Tensor c128_page_indices;
+    infinicore::Tensor c128_topk_lengths_clamp1;
+    infinicore::Tensor c4_compress_write_loc;
+    infinicore::Tensor c4_compress_extra_loc;
+    infinicore::Tensor c128_compress_write_loc;
+};
+
 class InfinilmModel : public infinicore::nn::Module {
 public:
     struct Config {
@@ -35,6 +53,7 @@ public:
         std::optional<infinicore::Tensor> block_tables;
         /// Slot ids for each token `[seq]`. Used for paged cache.
         std::optional<infinicore::Tensor> slot_mapping;
+        DeepSeekV4Input deepseek_v4;
         /// Mamba state cache indices read at the start of each request forward, of shape `[num_requests]`.
         std::optional<infinicore::Tensor> mamba_init_state_indices;
         /// Mamba state cache indices written with the final state of each request forward, of shape `[num_requests]`.

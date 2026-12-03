@@ -23,7 +23,8 @@ class PagedKVCacheConfig(CacheConfig, _infinilm.PagedKVCacheConfig):
         num_blocks: int,
         block_size: int = 256,
         max_batch_size: int = 1,
+        max_cache_len: int = 4096,
     ):
         _infinilm.PagedKVCacheConfig.__init__(
-            self, num_blocks, block_size, max_batch_size
+            self, num_blocks, block_size, max_batch_size, max_cache_len
         )

@@ -2,14 +2,26 @@
 #include <stdexcept>
 
 namespace infinilm::config {
-QuantConfig::QuantConfig(const nlohmann::json &json) : quantization_config(json) {
+QuantConfig::QuantConfig(const nlohmann::json &json, const nlohmann::json &model_config)
+    : quantization_config(json), model_config(model_config) {
     this->quantization_method = get_quantization_method();
 }
 
 std::shared_ptr<infinilm::quantization::BaseQuantization>
 QuantConfig::get_quantization_method() const {
     if (quantization_config.is_null()) {
-        return std::make_shared<infinilm::quantization::NoneQuantization>(quantization_config); // Default case if no matching scheme
+        // Native DeepSeek-V4 checkpoints mark W8A8 with expert_dtype rather
+        // than a HuggingFace quantization_config. Reuse the established W8A8
+        // compressed-tensor layout so weight_scale parameters are allocated.
+        const std::string expert_dtype = model_config.value("expert_dtype", "");
+        if (expert_dtype == "int8") {
+            nlohmann::json inferred_config = {
+                {"quant_method", "compressed-tensors"},
+                {"source", "expert_dtype"},
+            };
+            return std::make_shared<infinilm::quantization::CompressedTensors>(inferred_config);
+        }
+        return std::make_shared<infinilm::quantization::NoneQuantization>(quantization_config);
     }
 
     const std::string quant_method = quantization_config.value("quant_method", "");

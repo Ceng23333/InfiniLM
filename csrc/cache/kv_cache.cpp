@@ -80,10 +80,12 @@ infinicore::Tensor create_layer_kv_cache(
 PagedKVCacheConfig::PagedKVCacheConfig(
     size_t num_blocks,
     size_t block_size,
-    size_t max_batch_size)
+    size_t max_batch_size,
+    size_t max_cache_len)
     : num_blocks_(num_blocks),
       block_size_(block_size),
-      max_batch_size_(max_batch_size) {
+      max_batch_size_(max_batch_size),
+      max_cache_len_(max_cache_len) {
 }
 
 std::unique_ptr<CacheConfig>
@@ -104,6 +106,11 @@ PagedKVCacheConfig::block_size() const {
 size_t
 PagedKVCacheConfig::max_batch_size() const {
     return max_batch_size_;
+}
+
+size_t
+PagedKVCacheConfig::max_cache_len() const {
+    return max_cache_len_;
 }
 
 namespace PagedKVCache {

@@ -1,4 +1,5 @@
 #include "infinicore/nn/module.hpp"
+#include "infinicore/context/context.hpp"
 #include <spdlog/spdlog.h>
 #include <stdexcept>
 
@@ -69,6 +70,11 @@ void Module::load_parameter(const std::string &name, const Tensor &param) {
 }
 
 void Module::load_parameters_no_sync(const std::unordered_map<std::string, Tensor> &params, bool strict) {
+    // LOADPERF-v3: issue H2D copies asynchronously and synchronize once at the end;
+    // host sources (views + contiguous temps) are retained until the sync. On CPU
+    // parameters nothing changes (memmove path).
+    std::vector<Tensor> retained;
+    bool any_device = false;
     auto all_params = state_dict();
     for (const auto &[name, param] : params) {
         auto it = all_params.find(name);
@@ -80,10 +86,30 @@ void Module::load_parameters_no_sync(const std::unordered_map<std::string, Tenso
         }
         auto existing_param = it->second;
         try {
-            existing_param.load_no_sync(param);
+            static const bool async_load = [] {
+                const char *v = getenv("INFINILM_ASYNC_LOAD");
+                return v != nullptr && v[0] == '1';
+            }();
+            static const bool per_tensor_sync = [] {
+                const char *v = getenv("INFINILM_ASYNC_SYNC_PER_TENSOR");
+                return v != nullptr && v[0] == '1';
+            }();
+            if (async_load && existing_param->device().type() != infinicore::Device::Type::kCpu) {
+                any_device = true;
+                existing_param.load_no_sync(param, /*async=*/true, &retained);
+                if (per_tensor_sync) {
+                    infinicore::context::syncStream();
+                    retained.clear();
+                }
+            } else {
+                existing_param.load_no_sync(param);
+            }
         } catch (const std::exception &e) {
             throw std::runtime_error("Error loading parameter '" + name + "'. \n" + e.what());
         }
+    }
+    if (any_device) {
+        infinicore::context::syncStream();
     }
 }
 

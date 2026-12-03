@@ -21,6 +21,15 @@ from infinilm.llm import AsyncLLMEngine, FinishReason, SamplingParams
 from infinilm.moe_config import configure_moe_ep_backend
 from infinilm.server.openai_protocol import ToolCallStreamParser, parse_tool_calls
 
+# TAKENOVER 2026-12-02 (L1 "align with the vLLM path"): the 'vllm_int8' routed-expert backend calls the op
+# vllm::hpcc_outplace_fused_experts, which is registered only once vllm_mars' fused_moe module is imported.
+# Must happen in every rank process before the first MoE forward.
+if os.environ.get("INFINILM_DSV4_ROUTED_EXPERT_BACKEND", "") in ("vllm", "vllm_int8", "hpcc_fused_experts"):
+    try:
+        import vllm_mars.model_executor.layers.fused_moe.fused_moe  # noqa: F401,E402
+    except Exception as _e:  # pragma: no cover - surfaced at startup, fail fast
+        raise RuntimeError(f"DSV4 routed-expert backend 'vllm_int8' needs vllm_mars (import failed: {_e})") from _e
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_STREAM_TIMEOUT = 100.0

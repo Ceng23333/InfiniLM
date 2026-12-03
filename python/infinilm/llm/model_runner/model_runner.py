@@ -99,8 +99,12 @@ class ModelRunner:
                 num_blocks=config.num_blocks,
                 block_size=config.block_size,
                 max_batch_size=config.max_batch_size,
+                max_cache_len=config.max_cache_len,
             )
-            logger.info(f"Using Paged KV Cache with num_blocks={config.num_blocks}")
+            logger.info(
+                f"Using Paged KV Cache with num_blocks={config.num_blocks} "
+                f"max_cache_len={config.max_cache_len}"
+            )
         else:
             raise ValueError(f"Unsupported cache_type: {config.cache_type}")
 

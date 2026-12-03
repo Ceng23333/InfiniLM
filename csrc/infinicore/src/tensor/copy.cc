@@ -16,8 +16,17 @@ void copyCpuStrided(std::byte *dst,
                     const Strides &src_strides,
                     size_t element_size,
                     size_t dim = 0) {
-    if (dim == shape.size()) {
-        std::memmove(dst, src, element_size);
+    // LOADPERF: collapse the trailing dims that are unit-stride in BOTH tensors and move
+    // each inner run with one memmove. (Was: one recursive call + one memmove PER ELEMENT,
+    // i.e. ~1M one-byte moves for a [4096, 256] int8 MoE slice before its H2D copy.)
+    size_t inner = element_size;
+    size_t end = shape.size();
+    while (end > dim && src_strides[end - 1] == 1 && dst_strides[end - 1] == 1) {
+        inner *= shape[end - 1];
+        --end;
+    }
+    if (end == dim) {
+        std::memmove(dst, src, inner);
         return;
     }
 
@@ -47,6 +56,10 @@ Tensor TensorImpl::to(Device device) const {
 }
 
 void TensorImpl::copy_from(Tensor src) {
+    copy_from(src, /*async=*/false);
+}
+
+void TensorImpl::copy_from(Tensor src, bool async) {
     if (src->shape() != this->shape()) {
         throw std::runtime_error(
             "Cannot copy from tensor with different shape. Src: " + src->info() + " Dst: " + this->info());
@@ -93,9 +106,11 @@ void TensorImpl::copy_from(Tensor src) {
             }
         } else if (src->device().type() == Device::Type::kCpu) {
             context::setDevice(this->device());
-            // copy_from does not retain the host source after it returns.
+            // LOADPERF-v3: caller may pass async=true and retain `src` until it
+            // synchronizes the stream; with the default async=false the copy is
+            // internally synchronized as before.
             if (this->is_contiguous()) {
-                context::memcpyH2D(this->data(), src->data(), copy_size, false);
+                context::memcpyH2D(this->data(), src->data(), copy_size, async);
             } else {
                 auto local_src = Tensor::empty(this->shape(), this->dtype(), this->device());
                 context::memcpyH2D(local_src->data(), src->data(), copy_size, false);

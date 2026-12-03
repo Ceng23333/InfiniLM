@@ -1,7 +1,9 @@
 #pragma once
 
+#include "flash_mla_sched_meta.hpp"
 #include "../models/infinilm_model.hpp"
 #include "piecewise_prefill_state.hpp"
+#include <stdexcept>
 
 namespace infinilm::global_state {
 
@@ -53,6 +55,70 @@ struct AttentionMetadata {
                                                                                        input.slot_mapping) {}
 };
 
+struct DSV4AttnMetadata {
+    infinicore::Tensor swa_indices;
+    infinicore::Tensor swa_topk_lengths;
+    infinicore::Tensor raw_out_loc;
+    infinicore::Tensor page_table;
+    infinicore::Tensor c4_out_loc;
+    infinicore::Tensor c4_positions;
+    infinicore::Tensor c4_topk_lengths_raw;
+    infinicore::Tensor c4_sparse_topk_lengths;
+    infinicore::Tensor c128_out_loc;
+    infinicore::Tensor c128_positions;
+    infinicore::Tensor c128_page_indices;
+    infinicore::Tensor c128_topk_lengths_clamp1;
+    infinicore::Tensor c4_compress_write_loc;
+    infinicore::Tensor c4_compress_extra_loc;
+    infinicore::Tensor c128_compress_write_loc;
+    FlashMLASchedMeta c1_flashmla_metadata;
+    FlashMLASchedMeta c4_flashmla_metadata;
+    FlashMLASchedMeta c128_flashmla_metadata;
+
+    FlashMLASchedMeta &get_flashmla_metadata(size_t compress_ratio) {
+        if (compress_ratio == 0) return c1_flashmla_metadata;
+        if (compress_ratio == 4) return c4_flashmla_metadata;
+        if (compress_ratio == 128) return c128_flashmla_metadata;
+        throw std::runtime_error("DSV4AttnMetadata: invalid FlashMLA compress ratio");
+    }
+
+    const FlashMLASchedMeta &get_flashmla_metadata(size_t compress_ratio) const {
+        if (compress_ratio == 0) return c1_flashmla_metadata;
+        if (compress_ratio == 4) return c4_flashmla_metadata;
+        if (compress_ratio == 128) return c128_flashmla_metadata;
+        throw std::runtime_error("DSV4AttnMetadata: invalid FlashMLA compress ratio");
+    }
+
+    DSV4AttnMetadata() = default;
+
+    explicit DSV4AttnMetadata(const infinilm::InfinilmModel::Input &input)
+        : swa_indices(input.deepseek_v4.swa_indices),
+          swa_topk_lengths(input.deepseek_v4.swa_topk_lengths),
+          raw_out_loc(input.deepseek_v4.raw_out_loc),
+          page_table(input.deepseek_v4.page_table),
+          c4_out_loc(input.deepseek_v4.c4_out_loc),
+          c4_positions(input.deepseek_v4.c4_positions),
+          c4_topk_lengths_raw(input.deepseek_v4.c4_topk_lengths_raw),
+          c4_sparse_topk_lengths(input.deepseek_v4.c4_sparse_topk_lengths),
+          c128_out_loc(input.deepseek_v4.c128_out_loc),
+          c128_positions(input.deepseek_v4.c128_positions),
+          c128_page_indices(input.deepseek_v4.c128_page_indices),
+          c128_topk_lengths_clamp1(input.deepseek_v4.c128_topk_lengths_clamp1),
+          c4_compress_write_loc(input.deepseek_v4.c4_compress_write_loc),
+          c4_compress_extra_loc(input.deepseek_v4.c4_compress_extra_loc),
+          c128_compress_write_loc(input.deepseek_v4.c128_compress_write_loc) {}
+};
+
+struct DeepSeekV4LayerKVCache {
+    infinicore::Tensor swa_cache_raw;
+    infinicore::Tensor c4_cache_raw;
+    infinicore::Tensor c4_indexer_cache_raw;
+    infinicore::Tensor c128_cache_raw;
+    infinicore::Tensor kv_scale;
+    infinicore::Tensor compressor_state;
+    infinicore::Tensor indexer_compressor_state;
+};
+
 struct MultiModalMetadata {
     std::optional<std::vector<size_t>> image_req_ids;
     // Flattened [start, end) token ranges in the current packed language sequence.
@@ -70,9 +136,11 @@ struct MambaMetadata {
 
 struct ForwardContext {
     AttentionMetadata attn_metadata;
+    DSV4AttnMetadata dsv4_attn_metadata;
     MambaMetadata mamba_metadata;
     MultiModalMetadata mm_metadata;
     std::vector<infinicore::Tensor> kv_cache_vec;
+    std::vector<DeepSeekV4LayerKVCache> deepseek_v4_kv_cache_vec;
     std::vector<infinicore::Tensor> conv_state_vec;
     std::vector<infinicore::Tensor> ssm_state_vec;
     PiecewisePrefillState piecewise;

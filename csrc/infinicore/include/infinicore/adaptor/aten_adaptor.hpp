@@ -29,6 +29,10 @@ inline at::ScalarType to_at_dtype(DataType dtype) {
         return at::kHalf;
     case DataType::kBFloat16:
         return at::kBFloat16;
+    case DataType::kInt8:
+        return at::kChar;
+    case DataType::kUInt8:
+        return at::kByte;
     case DataType::kInt32:
         return at::kInt;
     case DataType::kInt64:

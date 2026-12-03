@@ -2,7 +2,7 @@
 
 namespace infinilm::config {
 ModelConfig::ModelConfig(const nlohmann::json &json) : config_json(json) {
-    this->quant_config = QuantConfig(config_json["quantization_config"]);
+    this->quant_config = QuantConfig(config_json["quantization_config"], config_json);
 };
 
 ModelConfig::ModelConfig(const std::string &path) {
@@ -13,7 +13,7 @@ ModelConfig::ModelConfig(const std::string &path) {
     } else {
         throw std::runtime_error("Could not open config file: " + path);
     }
-    this->quant_config = QuantConfig(config_json["quantization_config"]);
+    this->quant_config = QuantConfig(config_json["quantization_config"], config_json);
 }
 
 infinilm::quantization::QuantScheme

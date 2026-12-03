@@ -76,6 +76,10 @@ def _is_internal_moe_packed_weight(key: str) -> bool:
         or key.endswith(".mlp.experts.w2_weight")
         or key.endswith(".mlp.experts.w1")
         or key.endswith(".mlp.experts.w2")
+        or key.endswith(".ffn.experts.w13_weight")
+        or key.endswith(".ffn.experts.w13_weight_scale")
+        or key.endswith(".ffn.experts.w2_weight")
+        or key.endswith(".ffn.experts.w2_weight_scale")
     )
 
 
@@ -140,7 +144,16 @@ def load_state_dict(
         for k in f.keys():
             tensor = f.get_tensor(k)
             preserve_fp32 = k.endswith(preserve_fp32_suffixes)
-            if tensor.is_floating_point() and not preserve_fp32:
+            if k.endswith("_scale"):
+                tensor = tensor.to(device=device, dtype=torch.float32)
+            elif k.endswith(".attn.attn_sink"):
+                tensor = tensor.to(device=device, dtype=torch.float32)
+            elif ".hc_" in k or k.startswith("hc_"):
+                if tensor.is_floating_point():
+                    tensor = tensor.to(device=device, dtype=torch.float32)
+            elif k.endswith(".ffn.gate.bias"):
+                tensor = tensor.to(device=device, dtype=torch.float32)
+            elif tensor.is_floating_point() and not preserve_fp32:
                 tensor = tensor.to(device=device, dtype=dtype)
             else:
                 tensor = tensor.to(device=device)
@@ -1085,6 +1098,39 @@ def _remap_kimi_k3(state_dict, config):
     return state_dict
 
 
+def _remap_deepseek_v4(state_dict, config):
+    """Map native DeepSeek-V4 checkpoint names to the InfiniLM module tree."""
+    remapped = {}
+    for key, tensor in state_dict.items():
+        if key.startswith("mtp."):
+            # The target inference graph does not instantiate Next-N MTP heads.
+            continue
+        if key.endswith(".compressor.ape"):
+            if tensor.ndim == 2 and tensor.shape[0] == 4:
+                tensor = (
+                    tensor.view(4, 2, -1)
+                    .transpose(0, 1)
+                    .contiguous()
+                    .view(8, -1)
+                )
+            tensor = tensor.to(dtype=torch.float32)
+            new_key = f"model.{key}"
+        elif key.startswith("layers."):
+            new_key = f"model.{key}"
+        elif key == "embed.weight":
+            new_key = "model.embed_tokens.weight"
+        elif key == "norm.weight":
+            new_key = "model.norm.weight"
+        elif key.startswith("hc_head_"):
+            new_key = f"model.{key}"
+        elif key == "head.weight":
+            new_key = "lm_head.weight"
+        else:
+            new_key = key
+        remapped[new_key] = tensor
+    return remapped
+
+
 _WEIGHT_REMAPPER = {
     "glm4": _remap_glm4,
     "chatglm": _remap_chatglm,
@@ -1097,4 +1143,5 @@ _WEIGHT_REMAPPER = {
     "qwen3_5_moe": _remap_qwen3_5_moe,
     "qwen3_next": _remap_qwen3_next,
     "kimi_k3": _remap_kimi_k3,
+    "deepseek_v4": _remap_deepseek_v4,
 }

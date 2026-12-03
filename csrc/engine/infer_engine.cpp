@@ -139,9 +139,18 @@ InferEngine::InferEngine(
                 "flash-attn requires a float16 or bfloat16 model dtype");
         }
         const size_t head_dim = model_config_->get_head_dim();
+        const bool deepseek_v4_head_dim =
+            model_config_->get_or<std::string>("model_type", "") == "deepseek_v4"
+            && head_dim == 512;
         if (head_dim == 0 || head_dim > 256 || head_dim % 8 != 0) {
+            if (!deepseek_v4_head_dim) {
+                throw std::invalid_argument(
+                    "flash-attn requires head_dim to be a positive multiple of 8 no greater than 256");
+            }
+        }
+        if (head_dim == 0 || head_dim % 8 != 0) {
             throw std::invalid_argument(
-                "flash-attn requires head_dim to be a positive multiple of 8 no greater than 256");
+                "flash-attn requires head_dim to be a positive multiple of 8");
         }
         if (device_type == infinicore::Device::Type::kMoore
             && head_dim != 64
@@ -326,6 +335,7 @@ InferEngine::Input::to_model_input(
         to_device(cu_seqlens),
         to_device(block_tables),
         to_device(slot_mapping),
+        {},
         to_device(mamba_init_state_indices),
         to_device(mamba_final_state_indices),
         to_device_vec(pixel_values),

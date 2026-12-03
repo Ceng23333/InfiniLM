@@ -28,6 +28,12 @@ public:
     void load(const Tensor &tensor);
 
     void load_no_sync(const Tensor &tensor);
+    // LOADPERF-v3: async batch-load entry. When async && retain != nullptr,
+        // sources that are plain views share parent memory; any materialized
+        // contiguous temp is pushed into *retain. The caller must synchronize
+        // the stream before releasing the retained tensors.
+    void load_no_sync(const Tensor &tensor, bool async,
+                      std::vector<Tensor> *retain = nullptr);
 
 protected:
     // Tensor parallel configs

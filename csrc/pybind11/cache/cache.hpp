@@ -34,10 +34,11 @@ inline void bind_cache(py::module &m) {
                infinilm::cache::CacheConfig,
                std::shared_ptr<infinilm::cache::PagedKVCacheConfig>>(m, "PagedKVCacheConfig")
         .def(
-            py::init<size_t, size_t, size_t>(),
+            py::init<size_t, size_t, size_t, size_t>(),
             py::arg("num_blocks"),
             py::arg("block_size") = 256,
-            py::arg("max_batch_size") = 1)
+            py::arg("max_batch_size") = 1,
+            py::arg("max_cache_len") = 4096)
         .def(
             "num_blocks",
             &infinilm::cache::PagedKVCacheConfig::num_blocks)
@@ -47,6 +48,9 @@ inline void bind_cache(py::module &m) {
         .def(
             "max_batch_size",
             &infinilm::cache::PagedKVCacheConfig::max_batch_size)
+        .def(
+            "max_cache_len",
+            &infinilm::cache::PagedKVCacheConfig::max_cache_len)
         .def("__repr__", [](const infinilm::cache::PagedKVCacheConfig &) {
             return "<PagedKVCacheConfig>";
         });

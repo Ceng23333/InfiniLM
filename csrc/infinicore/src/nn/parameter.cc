@@ -63,6 +63,11 @@ void Parameter::load(const Tensor &tensor) {
 }
 
 void Parameter::load_no_sync(const Tensor &tensor) {
+    load_no_sync(tensor, /*async=*/false, /*retain=*/nullptr);
+}
+
+void Parameter::load_no_sync(const Tensor &tensor, bool async,
+                             std::vector<Tensor> *retain) {
     if (impl_->dtype() != tensor->dtype()) {
         throw std::runtime_error("Dtype mismatch when loading tensor into parameter. Weight: " + impl_->info() + ", Tensor: " + tensor->info() + ".");
     }
@@ -88,9 +93,21 @@ void Parameter::load_no_sync(const Tensor &tensor) {
                               : tensor->contiguous()->view(expected_shape);
         }
         if (tp_size_ > 1) {
-            impl_->copy_from(source_tensor->narrow({{tp_dim_, tp_rank_ * impl_->size(tp_dim_), impl_->size(tp_dim_)}}));
+            Tensor src_view = source_tensor->narrow({{tp_dim_, tp_rank_ * impl_->size(tp_dim_), impl_->size(tp_dim_)}});
+            if (async && retain != nullptr && src_view->is_contiguous()) {
+                retain->push_back(src_view);
+                impl_->copy_from(src_view, true);
+            } else {
+                impl_->copy_from(src_view);
+            }
         } else {
-            impl_->copy_from(source_tensor);
+            // LOADPERF-v3 fix: tp_dim_ may be -1 for non-TP params — NEVER narrow here.
+            if (async && retain != nullptr && source_tensor->is_contiguous()) {
+                retain->push_back(source_tensor);
+                impl_->copy_from(source_tensor, true);
+            } else {
+                impl_->copy_from(source_tensor);
+            }
         }
     } else {
         if (num_shards_ == 0) {
@@ -112,7 +129,13 @@ void Parameter::load_no_sync(const Tensor &tensor) {
             throw std::runtime_error("Slice out of bounds! offset=" + std::to_string(offset) + ", shard_size=" + std::to_string(shard_size) + ", tensor_dim=" + std::to_string(tensor->shape()[tp_dim_]));
         }
 
-        impl_->copy_from(tensor->narrow({{tp_dim_, offset, shard_size}}));
+        Tensor src_view = tensor->narrow({{tp_dim_, offset, shard_size}});
+        if (async && retain != nullptr && src_view->is_contiguous()) {
+            retain->push_back(src_view);
+            impl_->copy_from(src_view, true);
+        } else {
+            impl_->copy_from(src_view);
+        }
     }
 }
 } // namespace infinicore::nn

@@ -97,7 +97,37 @@ protected:
 
 namespace infinilm::layers::linear {
 
-using ReplicatedLinear = infinilm::nn::Linear;
+class TPReplicatedLinear : public infinilm::nn::Linear {
+public:
+    TPReplicatedLinear(size_t in_features, size_t out_features, bool bias,
+                       const infinicore::DataType &dtype,
+                       const infinicore::Device &device)
+        : infinilm::nn::Linear(in_features, out_features, bias, dtype, device) {}
+
+    TPReplicatedLinear(size_t in_features, size_t out_features,
+                       std::shared_ptr<infinilm::quantization::BaseQuantization> quantization,
+                       bool bias,
+                       const infinicore::DataType &dtype,
+                       const infinicore::Device &device)
+        : infinilm::nn::Linear(in_features, out_features, std::move(quantization), bias, dtype, device) {}
+
+    TPReplicatedLinear(size_t in_features, size_t out_features,
+                       std::shared_ptr<infinilm::quantization::BaseQuantization> quantization,
+                       bool bias,
+                       const infinicore::DataType &dtype,
+                       const infinicore::Device &device,
+                       infinicore::Size /*tp_rank*/, infinicore::Size /*tp_size*/)
+        : infinilm::nn::Linear(in_features, out_features, std::move(quantization), bias, dtype, device) {}
+
+    TPReplicatedLinear(size_t in_features, size_t out_features, bool bias,
+                       const infinicore::DataType &dtype,
+                       const infinicore::Device &device,
+                       infinicore::Size /*tp_rank*/, infinicore::Size /*tp_size*/,
+                       void * /*communicator*/)
+        : infinilm::nn::Linear(in_features, out_features, bias, dtype, device) {}
+};
+
+using ReplicatedLinear = TPReplicatedLinear;
 using ColumnParallelLinear = infinilm::nn::ColumnParallelLinear;
 using RowParallelLinear = infinilm::nn::RowParallelLinear;
 using BaseLinear = infinilm::nn::BaseLinear;

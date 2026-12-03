@@ -12,7 +12,7 @@ class QuantConfig {
     // This is currently a basic version and will be extended in the future.
 public:
     QuantConfig() = default;
-    QuantConfig(const nlohmann::json &json);
+    QuantConfig(const nlohmann::json &json, const nlohmann::json &model_config);
 
     std::shared_ptr<infinilm::quantization::BaseQuantization> get_quantization_method() const;
 
@@ -49,6 +49,7 @@ public:
 
 private:
     nlohmann::json quantization_config;
+    nlohmann::json model_config;
     std::shared_ptr<infinilm::quantization::BaseQuantization> quantization_method;
 
     infinilm::quantization::KVQuantAlgo kv_quant_scheme = infinilm::quantization::KVQuantAlgo::NONE;

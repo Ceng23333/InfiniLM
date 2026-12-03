@@ -43,8 +43,25 @@ thread_local std::shared_ptr<Runtime> ContextImpl::graph_runtime_;
 std::shared_ptr<Runtime> ContextImpl::getOrCreateRuntimeLocked(Device device, const std::thread::id &thread_id) {
     const auto type_index = static_cast<size_t>(device.type());
     const auto device_index = static_cast<size_t>(device.index());
-    INFINICORE_ASSERT(type_index < runtime_table_.size());
-    INFINICORE_ASSERT(device_index < runtime_table_[type_index].size());
+    if (type_index < runtime_table_.size() &&
+        device_index >= runtime_table_[type_index].size()) {
+        if (device.type() == Device::Type::kMars) {
+            initializeDeviceType<Device::Type::kMars>();
+        }
+    }
+    if (type_index >= runtime_table_.size() ||
+        device_index >= runtime_table_[type_index].size()) {
+        const auto registered_count = type_index < runtime_table_.size()
+            ? runtime_table_[type_index].size() : 0;
+        spdlog::error(
+            "infinicore context has no runtime for device {}:{} "
+            "(registered_count={}, context={}, table={})",
+            static_cast<int>(device.type()), device.index(), registered_count,
+            static_cast<const void *>(this),
+            static_cast<const void *>(&runtime_table_));
+        throw std::out_of_range(
+            "infinicore runtime is not initialized for the requested device");
+    }
 
     auto &thread_runtimes = runtime_table_[type_index][device_index];
     if (const auto found = thread_runtimes.find(thread_id); found != thread_runtimes.end()) {

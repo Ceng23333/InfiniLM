@@ -1,0 +1,229 @@
+#include "infinicore/ops/deepseek_v4_hash_topk.hpp"
+
+#include "../kernel/deepseek_v4_hash_topk_kernel.hpp"
+
+#include "../../../utils.hpp"
+#include "infinicore/context/context.hpp"
+#include "infinicore/device.hpp"
+#include "infinicore/graph/graph.hpp"
+
+#include <stdexcept>
+#include <string>
+
+namespace infinicore::op {
+
+INFINICORE_GRAPH_OP_CLASS(DeepseekV4HashTopkSglangKernel, Tensor, Tensor, const Tensor &, const Tensor &, const Tensor &, int64_t, float);
+INFINICORE_GRAPH_OP_DISPATCHERS_IMPL(DeepseekV4HashTopkSglangKernel);
+
+namespace {
+
+void check_accelerator_tensor(const Tensor &tensor, const char *op_name) {
+#if defined(ENABLE_HYGON_API)
+    if (tensor->device().type() != Device::Type::kHygon) {
+        throw std::runtime_error(std::string(op_name) + " expects HYGON tensors in this build.");
+    }
+#elif defined(ENABLE_NVIDIA_API)
+    if (tensor->device().type() != Device::Type::kNvidia) {
+        throw std::runtime_error(std::string(op_name) + " expects NVIDIA tensors in this build.");
+    }
+#else
+    (void)tensor;
+    (void)op_name;
+#endif
+}
+
+void check_shapes(const Tensor &topk_weights,
+                  const Tensor &topk_indices,
+                  const Tensor &router_logits,
+                  const Tensor &input_ids,
+                  const Tensor &tid2eid,
+                  int64_t num_fused_shared_experts) {
+    if (router_logits->ndim() != 2) {
+        throw std::runtime_error("deepseek_v4_hash_topk_sglang_kernel_ expects router_logits to be 2-D.");
+    }
+    if (input_ids->ndim() != 1) {
+        throw std::runtime_error("deepseek_v4_hash_topk_sglang_kernel_ expects input_ids to be 1-D.");
+    }
+    if (tid2eid->ndim() != 2) {
+        throw std::runtime_error("deepseek_v4_hash_topk_sglang_kernel_ expects tid2eid to be 2-D.");
+    }
+    if (topk_weights->shape() != topk_indices->shape()) {
+        throw std::runtime_error("deepseek_v4_hash_topk_sglang_kernel_ topk weight/index shape mismatch.");
+    }
+    if (num_fused_shared_experts < 0) {
+        throw std::runtime_error("deepseek_v4_hash_topk_sglang_kernel_ expects num_fused_shared_experts >= 0.");
+    }
+    if (topk_weights->shape() != Shape{router_logits->size(0), tid2eid->size(1) + num_fused_shared_experts}) {
+        throw std::runtime_error("deepseek_v4_hash_topk_sglang_kernel_ output shape mismatch.");
+    }
+    if (input_ids->size(0) != router_logits->size(0)) {
+        throw std::runtime_error("deepseek_v4_hash_topk_sglang_kernel_ input_ids/router token count mismatch.");
+    }
+}
+
+void check_scoring_config(float routed_scaling_factor, const std::string &scoring_func) {
+    if (scoring_func != "sqrtsoftplus") {
+        throw std::runtime_error("deepseek_v4_hash_topk_sglang_kernel_ only supports scoring_func='sqrtsoftplus'.");
+    }
+    if (routed_scaling_factor == 0.0f) {
+        throw std::runtime_error("deepseek_v4_hash_topk_sglang_kernel_ expects routed_scaling_factor != 0.");
+    }
+}
+
+constexpr int64_t sglang_hash_topk_warp_size_limit() {
+#if defined(ENABLE_HYGON_API)
+    return 64;
+#else
+    return 32;
+#endif
+}
+
+#if defined(ENABLE_HYGON_API) || defined(ENABLE_NVIDIA_API) || defined(ENABLE_MARS_API)
+void check_kernel_tensors(const Tensor &topk_weights,
+                          const Tensor &topk_indices,
+                          const Tensor &router_logits,
+                          const Tensor &input_ids,
+                          const Tensor &tid2eid) {
+    if (topk_weights->dtype() != DataType::kFloat32 || topk_indices->dtype() != DataType::kInt32 || router_logits->dtype() != DataType::kFloat32 || input_ids->dtype() != DataType::kInt64 || (tid2eid->dtype() != DataType::kInt64 && tid2eid->dtype() != DataType::kInt32)) {
+        throw std::runtime_error("deepseek_v4_hash_topk_sglang_kernel_ expects F32 weights/logits, I32 indices, I64 input_ids, and I64/I32 tid2eid.");
+    }
+    if (!topk_weights->is_contiguous() || !topk_indices->is_contiguous() || !router_logits->is_contiguous() || !input_ids->is_contiguous() || !tid2eid->is_contiguous()) {
+        throw std::runtime_error("deepseek_v4_hash_topk_sglang_kernel_ expects contiguous tensors.");
+    }
+}
+#endif
+
+} // namespace
+
+DeepseekV4HashTopkSglangKernel::DeepseekV4HashTopkSglangKernel(Tensor topk_weights,
+                                                               Tensor topk_indices,
+                                                               const Tensor &router_logits,
+                                                               const Tensor &input_ids,
+                                                               const Tensor &tid2eid,
+                                                               int64_t num_fused_shared_experts,
+                                                               float routed_scaling_factor) {
+    INFINICORE_ASSERT_TENSORS_SAME_DEVICE(topk_weights, topk_indices, router_logits, input_ids, tid2eid);
+    INFINICORE_GRAPH_OP_DISPATCH(topk_weights->device().type(), topk_weights, topk_indices, router_logits, input_ids, tid2eid, num_fused_shared_experts, routed_scaling_factor);
+}
+
+void DeepseekV4HashTopkSglangKernel::execute(Tensor topk_weights,
+                                             Tensor topk_indices,
+                                             const Tensor &router_logits,
+                                             const Tensor &input_ids,
+                                             const Tensor &tid2eid,
+                                             int64_t num_fused_shared_experts,
+                                             float routed_scaling_factor) {
+    INFINICORE_GRAPH_OP_RECORD_OR_RUN(DeepseekV4HashTopkSglangKernel, topk_weights, topk_indices, router_logits, input_ids, tid2eid, num_fused_shared_experts, routed_scaling_factor);
+}
+
+namespace deepseek_v4_hash_topk_sglang_graph_impl {
+
+struct HashTopkSglangPlannedMeta {
+    graph::GraphTensor topk_weights;
+    graph::GraphTensor topk_indices;
+    graph::GraphTensor router_logits;
+    graph::GraphTensor input_ids;
+    graph::GraphTensor tid2eid;
+    bool tid2eid_i64;
+    int64_t tokens;
+    int64_t num_experts;
+    int64_t topk;
+    int64_t num_fused_shared_experts;
+    float routed_scaling_factor;
+};
+
+void *plan_hash_topk_sglang(Tensor topk_weights,
+                            Tensor topk_indices,
+                            const Tensor &router_logits,
+                            const Tensor &input_ids,
+                            const Tensor &tid2eid,
+                            int64_t num_fused_shared_experts,
+                            float routed_scaling_factor) {
+    check_accelerator_tensor(router_logits, "DeepseekV4HashTopkSglangKernel");
+    check_scoring_config(routed_scaling_factor, "sqrtsoftplus");
+    check_shapes(topk_weights, topk_indices, router_logits, input_ids, tid2eid, num_fused_shared_experts);
+    check_kernel_tensors(topk_weights, topk_indices, router_logits, input_ids, tid2eid);
+    if (tid2eid->size(1) + num_fused_shared_experts > sglang_hash_topk_warp_size_limit()) {
+        throw std::runtime_error("DeepseekV4HashTopkSglangKernel supports fused topk <= device warp size.");
+    }
+    return new HashTopkSglangPlannedMeta{
+        graph::GraphTensor(topk_weights),
+        graph::GraphTensor(topk_indices),
+        graph::GraphTensor(router_logits),
+        graph::GraphTensor(input_ids),
+        graph::GraphTensor(tid2eid),
+        tid2eid->dtype() == DataType::kInt64,
+        static_cast<int64_t>(router_logits->size(0)),
+        static_cast<int64_t>(router_logits->size(1)),
+        static_cast<int64_t>(tid2eid->size(1)),
+        num_fused_shared_experts,
+        routed_scaling_factor};
+}
+
+void run_hash_topk_sglang(void *planned_meta) {
+#if defined(ENABLE_HYGON_API) || defined(ENABLE_NVIDIA_API) || defined(ENABLE_MARS_API)
+    auto *planned = reinterpret_cast<HashTopkSglangPlannedMeta *>(planned_meta);
+    deepseek_v4_hash_topk::launch_hash_topk_sglang(
+        reinterpret_cast<float *>(planned->topk_weights->data()),
+        reinterpret_cast<int32_t *>(planned->topk_indices->data()),
+        reinterpret_cast<const float *>(planned->router_logits->data()),
+        reinterpret_cast<const int64_t *>(planned->input_ids->data()),
+        planned->tid2eid->data(),
+        planned->tid2eid_i64,
+        planned->tokens,
+        planned->num_experts,
+        planned->topk,
+        planned->num_fused_shared_experts,
+        planned->routed_scaling_factor,
+        context::getStream());
+#else
+    (void)planned_meta;
+    throw std::runtime_error("DeepseekV4HashTopkSglangKernel requires a HYGON/NVIDIA build.");
+#endif
+}
+
+void cleanup_hash_topk_sglang(void **planned_meta_ptr) {
+    delete *reinterpret_cast<HashTopkSglangPlannedMeta **>(planned_meta_ptr);
+    *planned_meta_ptr = nullptr;
+}
+
+} // namespace deepseek_v4_hash_topk_sglang_graph_impl
+
+namespace deepseek_v4_hash_topk_sglang_register {
+INFINICORE_GRAPH_OP_REGISTER_ALLDEVICE(DeepseekV4HashTopkSglangKernel,
+                                       &deepseek_v4_hash_topk_sglang_graph_impl::plan_hash_topk_sglang,
+                                       &deepseek_v4_hash_topk_sglang_graph_impl::run_hash_topk_sglang,
+                                       &deepseek_v4_hash_topk_sglang_graph_impl::cleanup_hash_topk_sglang);
+} // namespace deepseek_v4_hash_topk_sglang_register
+
+void deepseek_v4_hash_topk_sglang_kernel_(Tensor topk_weights,
+                                          Tensor topk_indices,
+                                          const Tensor &router_logits,
+                                          const Tensor &input_ids,
+                                          const Tensor &tid2eid,
+                                          int64_t num_fused_shared_experts,
+                                          float routed_scaling_factor,
+                                          const std::string &scoring_func) {
+#if defined(ENABLE_HYGON_API) || defined(ENABLE_NVIDIA_API) || defined(ENABLE_MARS_API)
+    check_scoring_config(routed_scaling_factor, scoring_func);
+    DeepseekV4HashTopkSglangKernel::execute(topk_weights,
+                                            topk_indices,
+                                            router_logits,
+                                            input_ids,
+                                            tid2eid,
+                                            num_fused_shared_experts,
+                                            routed_scaling_factor);
+#else
+    (void)topk_weights;
+    (void)topk_indices;
+    (void)router_logits;
+    (void)input_ids;
+    (void)tid2eid;
+    (void)num_fused_shared_experts;
+    (void)routed_scaling_factor;
+    (void)scoring_func;
+    throw std::runtime_error("deepseek_v4_hash_topk_sglang_kernel_ requires a HYGON/NVIDIA build.");
+#endif
+}
+
+} // namespace infinicore::op

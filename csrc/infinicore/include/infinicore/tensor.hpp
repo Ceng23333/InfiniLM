@@ -183,6 +183,10 @@ public:
      * @return A new tensor with the same data on the specified device
      */
     void copy_from(Tensor src);
+    // LOADPERF-v3: async variant — CPU->device copies are issued on the current
+    // stream without an internal sync; the caller MUST retain host sources until
+    // it synchronizes the stream.
+    void copy_from(Tensor src, bool async);
 
     /**
      * Return a tensor with the same data in contiguous arrangement as current tensor.
