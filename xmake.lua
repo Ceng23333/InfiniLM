@@ -207,6 +207,10 @@ target("infinicore_runtime")
     remove_files("csrc/infinicore/src/ops/*/*_flashattn.cc")
     remove_files("csrc/infinicore/src/ops/*/*_hygon.cc")
     remove_files("csrc/infinicore/src/ops/*/*_moore.cc")
+    -- R5 (2026-12-04, pod-219 hunt): the stale tj-234-design Mars impl registers SparseDecodeFwd for kMars with
+    -- override_existing=true and races the validated hygon/Mars bridge for the dispatcher slot (winner = link order).
+    -- A from-scratch rebuild linked it last -> pybind cast error + crash at the first forward. Keep it out of the build.
+    remove_files("csrc/infinicore/src/deepseek_v4_ops/flash_mla/sparse_decode_fwd/sparse_decode_fwd_mars.cc")
     if MARS_SDK_PRESENT and not os.getenv("MACA_PATH") then
         remove_files("csrc/infinicore/src/ops/*/*_metax.cc")
         remove_files("csrc/infinicore/src/ops/*/*_metax.maca")

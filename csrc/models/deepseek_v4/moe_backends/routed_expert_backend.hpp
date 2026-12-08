@@ -14,6 +14,7 @@ enum class RoutedExpertBackend {
     AiterSplit,
     LightopSplit,
     VllmInt8,  // TAKENOVER 2026-12-02: vLLM-mars 0.30 vllm::hpcc_outplace_fused_experts (Triton int8 W8A8)
+    NativeInt8, // NATIVE MoE (2026-12-04): the same int8 W8A8 pipeline in C++ (no Python on the rank hot path)
 };
 
 struct RoutedExpertBackendChoice {

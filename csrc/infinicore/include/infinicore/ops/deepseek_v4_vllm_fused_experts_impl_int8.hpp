@@ -26,4 +26,19 @@ void deepseek_v4_vllm_fused_experts_impl_int8_(Tensor output,
                                                double routed_scaling_factor = 1.0,
                                                bool inplace = false);
 
+// NATIVE MoE (2026-12-04): the same int8 W8A8 pipeline as deepseek_v4_vllm_fused_experts_impl_int8_, executed in C++
+// (_C::dynamic_scaled_int8_quant, _moe_C::moe_align_block_size, hctlassEx grouped GEMM, _C::silu_and_mul,
+// _moe_C::moe_sum) so that no rank thread needs the interpreter lock for the MoE.
+void deepseek_v4_native_fused_experts_impl_int8_(
+Tensor output,
+                                               const Tensor &hidden_states,
+                                               const Tensor &w1,
+                                               const Tensor &w2,
+                                               const Tensor &topk_weights,
+                                               const Tensor &topk_ids,
+                                               const Tensor &w1_scale,
+                                               const Tensor &w2_scale,
+                                               int64_t global_num_experts,
+                                               double routed_scaling_factor = 1.0,
+                                               bool inplace = false);
 } // namespace infinicore::op

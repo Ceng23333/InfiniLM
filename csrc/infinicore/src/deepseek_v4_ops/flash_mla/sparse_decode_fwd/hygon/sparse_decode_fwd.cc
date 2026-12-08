@@ -4,6 +4,7 @@
 
 #include "infinicore/device.hpp"
 #include "infinicore/dtype.hpp"
+#include "infinicore/utils/rank_sync.hpp"
 
 #ifdef ENABLE_ATEN
 #include "infinicore/adaptor/aten_adaptor.hpp"
@@ -106,6 +107,15 @@ Shape shape_from_at_tensor_for_sparse_decode(const at::Tensor &tensor) {
     return shape;
 }
 
+/* ranksync diagnostics (2026-12-04): INFINILM_BRIDGE_TRACE=1 adds markers around the GIL hand-off. */
+bool bridge_trace() {
+    static const bool on = [] {
+        const char *e = std::getenv("INFINILM_BRIDGE_TRACE");
+        return e != nullptr && *e != '\0' && e[0] != '0';
+    }();
+    return on;
+}
+
 void copy_flashmla_return_tensor_exact(Tensor &dst, at::Tensor src, const char *name) {
     if (!src.defined()) {
         throw std::runtime_error(std::string("sparse_decode_fwd_impl: FlashMLA returned undefined ") + name + ".");
@@ -182,7 +192,17 @@ at::Tensor dequantize_flashmla_cache_for_mars(const Tensor &tensor) {
             "MARS FlashMLA bridge requires at least 583 raw bytes per state.");
     }
 
-    auto flat = raw.reshape({blocks * page_size * heads, bytes_per_state});
+    /* datafix (2026-12-04, pod-219 NaN hunt): the writer stores each token's 576 value bytes at
+     * page_base + offset*576 (writer .cu: value_ptr = page_ptr + offset*kValueBytesPerToken) and keeps the
+     * 8-byte scale slots in the page tail. Reading the data through the [.., 584] view shifted every key at
+     * page offset >= 1 by 8*offset bytes (only token 0 was correct) -> inf/NaN scores -> NaN hidden states.
+     * Read the data through a 576-stride view of the same storage; the page-tail scale read below is unchanged. */
+    const int64_t block_stride = raw.stride(0); /* bytes per block = page_bytes */
+    if (block_stride < 576 * page_size + 8 * page_size) {
+        throw std::runtime_error("MARS FlashMLA bridge: block stride too small for page-tail scale table");
+    }
+    auto data576 = raw.as_strided({blocks, page_size, heads, 576}, {block_stride, 576, 576, 1}, raw.storage_offset());
+    auto flat = data576.reshape({blocks * page_size * heads, 576});
     auto nope_fp8 = flat.slice(1, 0, 448)
                         .view(at::ScalarType::Float8_e4m3fn)
                         .to(at::kFloat)
@@ -194,10 +214,6 @@ at::Tensor dequantize_flashmla_cache_for_mars(const Tensor &tensor) {
      * on the shared storage (never through the 584-wide reshape, which cannot see the tail). */
     if (heads != 1 || raw.dim() != 4) {
         throw std::runtime_error("MARS FlashMLA bridge: unexpected raw cache geometry for scale table");
-    }
-    const int64_t block_stride = raw.stride(0); /* bytes per block = page_bytes */
-    if (block_stride < 576 * page_size + 8 * page_size) {
-        throw std::runtime_error("MARS FlashMLA bridge: block stride too small for page-tail scale table");
     }
     auto scale_table = raw.as_strided({blocks, page_size, 7}, {block_stride, 8, 1}, 576 * page_size);
     auto scale_exponent = scale_table.reshape({blocks * page_size, 7}).to(at::kFloat); /* [N,7] */
@@ -480,7 +496,17 @@ void sparse_decode_fwd_impl(
                  static_cast<long long>(heads), static_cast<long long>(std::max(heads, kKernelHeads)),
                  static_cast<long long>(kv_kernel.size(0)), static_cast<long long>(kv_kernel.size(2)));
     std::fflush(stderr);
+    /* ranksync (2026-12-04, pod-219 first-request deadlock): all rank threads rendezvous BEFORE this Python
+     * section. With TP collectives between the GIL points, a rank that holds the GIL while waiting on GPU
+     * progress can depend on a rank that is itself waiting for the GIL -> permanent deadlock. After the
+     * rendezvous every rank has enqueued all earlier collectives, so a wait inside the section is bounded by
+     * GPU time. No-op unless INFINILM_RANK_BARRIER=<TP size> is set (see infinicore/utils/rank_sync.hpp). */
+    infinicore::rank_sync::before_python_section();
+    at::Tensor flash_out_at; /* [qb, sq, 64, 512] */
+    at::Tensor flash_lse_at; /* [qb, 64, sq] */
     {
+        /* ranksync v2: FIFO turn BEFORE the GIL -> exactly one rank thread competes for the interpreter lock. */
+        infinicore::rank_sync::TurnGuard turn(infinicore::rank_sync::python_turn());
         py::gil_scoped_acquire gil;
         std::fprintf(stderr,
                      "[MARS_FLASHMLA_BRIDGE] enter tokens=%lld heads=%lld blocks=%lld page=%lld extra=%d\n",
@@ -542,20 +568,29 @@ void sparse_decode_fwd_impl(
             throw std::runtime_error("MARS FlashMLA sparse decode returned an invalid result.");
         }
         py::tuple result_tuple = result.cast<py::tuple>();
-        at::Tensor flash_out_at = result_tuple[0].cast<at::Tensor>(); /* [qb, sq, 64, 512] */
-        at::Tensor flash_lse_at = result_tuple[1].cast<at::Tensor>(); /* [qb, 64, sq] */
-        auto out_real = flash_out_at.narrow(2, 0, heads).contiguous(); /* drop padded heads */
-        auto lse_real = flash_lse_at.narrow(1, 0, heads).contiguous();
-        copy_flashmla_return_tensor_exact(out, out_real, "out");
-        try {
-            copy_flashmla_return_tensor_exact(lse, lse_real, "softmax_lse");
-        } catch (const std::exception &e) {
-            std::fprintf(stderr, "[MARS_FLASHMLA_BRIDGE] lse not copied (%s)\n", e.what());
+        flash_out_at = result_tuple[0].cast<at::Tensor>(); /* [qb, sq, 64, 512] */
+        flash_lse_at = result_tuple[1].cast<at::Tensor>(); /* [qb, 64, sq] */
+        if (bridge_trace()) {
+            std::fprintf(stderr, "[MARS_FLASHMLA_BRIDGE] pyret (python call returned, GIL still held)\n");
             std::fflush(stderr);
         }
-        std::fprintf(stderr, "[MARS_FLASHMLA_BRIDGE] exit\n");
+    } /* gilscope (ranksync): the GIL is released here -- result handling below is plain ATen work, so this
+      * rank never waits on the GPU while holding the interpreter lock. */
+    auto out_real = flash_out_at.narrow(2, 0, heads).contiguous(); /* drop padded heads */
+    auto lse_real = flash_lse_at.narrow(1, 0, heads).contiguous();
+    copy_flashmla_return_tensor_exact(out, out_real, "out");
+    try {
+        copy_flashmla_return_tensor_exact(lse, lse_real, "softmax_lse");
+    } catch (const std::exception &e) {
+        std::fprintf(stderr, "[MARS_FLASHMLA_BRIDGE] lse not copied (%s)\n", e.what());
         std::fflush(stderr);
     }
+    if (bridge_trace()) {
+        std::fprintf(stderr, "[MARS_FLASHMLA_BRIDGE] copied (no GIL held)\n");
+        std::fflush(stderr);
+    }
+    std::fprintf(stderr, "[MARS_FLASHMLA_BRIDGE] exit\n");
+    std::fflush(stderr);
     return;
 #else
     throw std::runtime_error(

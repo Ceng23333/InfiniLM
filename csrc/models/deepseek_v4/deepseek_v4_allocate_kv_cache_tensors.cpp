@@ -6,6 +6,8 @@
 #include "infinicore/context/context.hpp"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -62,7 +64,18 @@ DeepseekV4KVCacheTensors deepseek_v4_allocate_kv_cache_tensors(const cache::Cach
     const size_t head_dim = text_config->get<size_t>("head_dim");
     const size_t index_head_dim = text_config->get_or<size_t>("index_head_dim", 128);
     const auto compress_ratios = text_config->get<std::vector<size_t>>("compress_ratios");
-    const size_t swa_num_blocks = std::max<size_t>(1, num_blocks / 10);
+    /* swafix (2026-12-04, pod-219 ATU hunt): the SWA raw cache was sized to num_blocks / 10 pages while slots are
+     * addressed with the SAME block ids as every other cache (slot = block_id * 256 + offset). The first block id
+     * >= num_blocks / 10 (51 with --num-blocks 512) made fused_k_norm_rope_flashmla_kernel write past the SWA tensor:
+     * silent KV corruption when the neighbour was mapped, an Xnack/ATU fault otherwise ("C4 concurrency fault",
+     * 11-28; reproduced 16:54:39 after ~51 cumulative blocks). The SWA cache must span the whole block-id space.
+     * INFINILM_DSV4_SWA_BLOCKS_DIV (default 1; 10 = the old behaviour) is kept for A/B. */
+    const char *swa_div_env = std::getenv("INFINILM_DSV4_SWA_BLOCKS_DIV");
+    const size_t swa_div =
+        (swa_div_env != nullptr && *swa_div_env != '\0') ? static_cast<size_t>(std::atoi(swa_div_env)) : 1;
+    const size_t swa_num_blocks = std::max<size_t>(1, num_blocks / std::max<size_t>(swa_div, 1));
+    std::fprintf(stderr, "[SWAFIX] swa cache pages=%zu of %zu blocks (div=%zu)\n", swa_num_blocks, num_blocks, swa_div);
+    std::fflush(stderr);
     if (index_head_dim % kDsv4IndexerQuantBlockSize != 0) {
         throw std::runtime_error("infinilm::models::deepseek_v4::deepseek_v4_allocate_kv_cache_tensors: index_head_dim must be divisible by 128");
     }

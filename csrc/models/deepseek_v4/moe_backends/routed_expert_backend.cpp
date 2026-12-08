@@ -38,7 +38,10 @@ RoutedExpertBackend parse_backend(const std::string &text) {
     if (text == "vllm" || text == "vllm_int8" || text == "hpcc_fused_experts") {
         return RoutedExpertBackend::VllmInt8;
     }
-    throw std::runtime_error("INFINILM_DSV4_ROUTED_EXPERT_BACKEND must be one of: naive, fused_experts_int8_marlin, aiter_split, lightop_split, vllm_int8");
+    if (text == "native" || text == "native_int8") {
+        return RoutedExpertBackend::NativeInt8;
+    }
+    throw std::runtime_error("INFINILM_DSV4_ROUTED_EXPERT_BACKEND must be one of: naive, fused_experts_int8_marlin, aiter_split, lightop_split, vllm_int8, native_int8");
 }
 
 infinicore::Tensor forward_naive(const RoutedExpertContext &ctx,
@@ -91,6 +94,40 @@ infinicore::Tensor forward_vllm(const RoutedExpertContext &ctx,
         hidden_states->dtype(),
         hidden_states->device());
     infinicore::op::deepseek_v4_vllm_fused_experts_impl_int8_(
+        output,
+        hidden_states,
+        ctx.w13_weight,
+        ctx.w2_weight,
+        topk_weights,
+        topk_indices,
+        ctx.w13_weight_scale,
+        ctx.w2_weight_scale,
+        static_cast<int64_t>(ctx.num_experts),
+        ctx.routed_scaling_factor,
+        false);
+    if (shared_output.has_value() && static_cast<bool>(*shared_output)) {
+        infinicore::op::add_(output, output, *shared_output);
+    }
+    return output;
+}
+
+// NATIVE MoE (2026-12-04): the vllm_int8 pipeline (per-channel int8 weights + per-token dynamic activation quant, HCTLASS
+// grouped GEMM) executed in C++ -- no Python, no interpreter lock on the rank hot path. The `vllm` backend remains
+// the parity oracle. The server must import vllm_mars' fused_moe before the first forward (stage ops + hctlassEx).
+infinicore::Tensor forward_native(const RoutedExpertContext &ctx,
+                                 DeepseekV4RoutedExpertScratch &scratch,
+                                 const infinicore::Tensor &hidden_states,
+                                 const infinicore::Tensor &topk_weights,
+                                 const infinicore::Tensor &topk_indices,
+                                 const std::optional<infinicore::Tensor> &shared_output) {
+    if (!ctx.w13_weight || !ctx.w2_weight) {
+        throw std::runtime_error("DeepseekV4 routed expert backend native_int8 requires original packed weights, but they were released after Marlin repack");
+    }
+    auto output = scratch.get_output(
+        {hidden_states->size(0), ctx.hidden_size},
+        hidden_states->dtype(),
+        hidden_states->device());
+    infinicore::op::deepseek_v4_native_fused_experts_impl_int8_(
         output,
         hidden_states,
         ctx.w13_weight,
@@ -394,12 +431,15 @@ const char *to_string(RoutedExpertBackend backend) {
         return "lightop_split";
     case RoutedExpertBackend::VllmInt8:
         return "vllm_int8";
+    case RoutedExpertBackend::NativeInt8:
+        return "native_int8";
     }
     return "unknown";
 }
 
 bool requires_marlin_repack(RoutedExpertBackend backend) {
-    return backend != RoutedExpertBackend::Naive && backend != RoutedExpertBackend::VllmInt8;
+    return backend != RoutedExpertBackend::Naive && backend != RoutedExpertBackend::VllmInt8 &&
+           backend != RoutedExpertBackend::NativeInt8;
 }
 
 MarlinGemmOverride read_marlin_gemm_override_from_env() {
@@ -497,6 +537,9 @@ infinicore::Tensor forward_routed_experts(RoutedExpertBackendChoice choice,
     if (choice.backend == RoutedExpertBackend::VllmInt8) {
         return forward_vllm(ctx, scratch, hidden_states, topk_weights, topk_indices, shared_output);
     }
+    if (choice.backend == RoutedExpertBackend::NativeInt8) {
+        return forward_native(ctx, scratch, hidden_states, topk_weights, topk_indices, shared_output);
+    }
 
     const auto config = select_marlin_gemm_config(
         hidden_states->size(0),
@@ -529,6 +572,8 @@ infinicore::Tensor forward_routed_experts(RoutedExpertBackendChoice choice,
         return forward_naive(ctx, scratch, hidden_states, topk_weights, topk_indices);
     case RoutedExpertBackend::VllmInt8:
         return forward_vllm(ctx, scratch, hidden_states, topk_weights, topk_indices, shared_output);
+    case RoutedExpertBackend::NativeInt8:
+        return forward_native(ctx, scratch, hidden_states, topk_weights, topk_indices, shared_output);
     }
     return forward_naive(ctx, scratch, hidden_states, topk_weights, topk_indices);
 }

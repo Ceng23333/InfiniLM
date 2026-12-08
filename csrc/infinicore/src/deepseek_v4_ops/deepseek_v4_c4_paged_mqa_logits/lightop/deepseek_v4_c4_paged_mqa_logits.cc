@@ -4,6 +4,12 @@
 
 #ifdef ENABLE_ATEN
 #include "infinicore/adaptor/aten_adaptor.hpp"
+#if defined(ENABLE_MARS_API)
+#include <ATen/ATen.h>
+#include <c10/cuda/CUDAGuard.h>
+#include <algorithm>
+#include <limits>
+#endif
 #include <ATen/ATen.h>
 #if defined(ENABLE_HYGON_API)
 #include <c10/hip/HIPGuard.h>
@@ -136,6 +142,12 @@ at::Tensor c4_fp8_e4m3fn_view(const Tensor &tensor) {
 }
 
 #if defined(ENABLE_MARS_API)
+/* fix #1 (2026-12-04): (1) PERF - the former Mars branch computed these logits on the HOST (CPU copies + a per-position
+ * .item() loop): ~26 ms per C4 layer per decode token, O(tokens * max_c4_seq_len) on prefill. (2) LAYOUT - the writer
+ * (deepseek_v4_indexer_compress_norm_rope_store_kernel.cu) stores FP8 e4m3 keys at page_ptr + offset*128 and the fp32
+ * scale in a page-tail table at page_ptr + 128*page_size + offset*4; the old reader assumed inline [128|4] rows at a
+ * 132-byte stride and read the key bytes as uint8 -> misaligned keys/scales for every page offset >= 1.
+ * Same math as the writer's layout, on the device, chunked over tokens (64 x max_len x 128 B gather). */
 void run_c4_paged_mqa_logits_mars(const Tensor &q_fp8,
                                   const Tensor &fused_weights,
                                   const Tensor &indexer_kv_cache_raw,
@@ -155,53 +167,72 @@ void run_c4_paged_mqa_logits_mars(const Tensor &q_fp8,
     check_mars_tensor(c4_seq_lens, op_name);
     check_mars_tensor(page_table, op_name);
     check_mars_tensor(logits, op_name);
+    c10::cuda::CUDAStreamGuard guard(infinicore::adaptor::get_cuda_stream());
 
-    auto q_cpu = c4_fp8_e4m3fn_view(q_fp8).to(at::kCPU).to(at::kFloat);
-    auto weights_cpu = infinicore::adaptor::to_aten_tensor(fused_weights).to(at::kCPU);
-    auto cache_cpu = infinicore::adaptor::to_aten_tensor(indexer_kv_cache_raw).to(at::kCPU);
-    auto seq_lens_cpu = infinicore::adaptor::to_aten_tensor(c4_seq_lens).to(at::kCPU).reshape({-1});
-    auto page_table_cpu = infinicore::adaptor::to_aten_tensor(page_table).to(at::kCPU);
-    auto logits_at = infinicore::adaptor::to_aten_tensor(logits);
-    auto logits_cpu = logits_at.to(at::kCPU);
+    auto q_at = c4_fp8_e4m3fn_view(q_fp8).to(at::kFloat);                                   /* [T, H, 128] */
+    auto weights_at = infinicore::adaptor::to_aten_tensor(fused_weights).to(at::kFloat);    /* [T, H] */
+    auto cache_at = infinicore::adaptor::to_aten_tensor(indexer_kv_cache_raw);              /* [blocks, page_bytes] u8 */
+    auto seq_lens_at = infinicore::adaptor::to_aten_tensor(c4_seq_lens).reshape({-1}).to(at::kLong); /* [T] */
+    auto page_table_at = infinicore::adaptor::to_aten_tensor(page_table).to(at::kLong);     /* [T, W] */
+    auto logits_at = infinicore::adaptor::to_aten_tensor(logits);                           /* [>=T, >=L] fp32 */
 
-    const int64_t tokens = q_cpu.size(0);
-    const int64_t cache_blocks = cache_cpu.size(0);
-    const float invalid_value = clean_logits ? -std::numeric_limits<float>::infinity() : 0.0f;
-    auto cache_pages = cache_cpu.view({cache_blocks, page_size, 1, kC4IndexerHeadDim + kC4IndexerScaleBytes});
-    auto query_vector = (q_cpu * weights_cpu.unsqueeze(2)).sum(1);
-
-    if (seq_lens_cpu.dim() != 1 || seq_lens_cpu.size(0) != tokens ||
-        page_table_cpu.dim() != 2 || page_table_cpu.size(0) != tokens ||
-        page_table_cpu.size(1) * page_size < max_c4_seq_len) {
+    const int64_t tokens = q_at.size(0);
+    const int64_t heads = q_at.size(1);
+    const int64_t cache_blocks = cache_at.size(0);
+    const int64_t page_bytes = cache_at.size(1);
+    const int64_t scale_offset_in_page = kC4IndexerHeadDim * page_size;                     /* bytes: 128 * 64 */
+    if (q_at.dim() != 3 || q_at.size(2) != kC4IndexerHeadDim) {
+        throw std::runtime_error("deepseek_v4_c4_paged_mqa_logits_ expects q_fp8 [tokens, heads, 128].");
+    }
+    if (weights_at.dim() != 2 || weights_at.size(0) != tokens || weights_at.size(1) != heads) {
+        throw std::runtime_error("deepseek_v4_c4_paged_mqa_logits_ expects fused_weights [tokens, heads].");
+    }
+    if (cache_at.dim() != 2 || page_bytes != (kC4IndexerHeadDim + kC4IndexerScaleBytes) * page_size ||
+        page_bytes % kC4IndexerHeadDim != 0 || page_bytes % kC4IndexerScaleBytes != 0) {
+        throw std::runtime_error("deepseek_v4_c4_paged_mqa_logits_ expects raw indexer cache [blocks, page_size * 132].");
+    }
+    if (seq_lens_at.size(0) != tokens || page_table_at.dim() != 2 || page_table_at.size(0) != tokens ||
+        page_table_at.size(1) * page_size < max_c4_seq_len) {
         throw std::runtime_error("deepseek_v4_c4_paged_mqa_logits_ Mars inputs have inconsistent shapes.");
     }
-
-    for (int64_t token = 0; token < tokens; ++token) {
-        const int64_t sequence_length = std::min<int64_t>(
-            seq_lens_cpu[token].item<int64_t>(), max_c4_seq_len);
-        for (int64_t position = 0; position < max_c4_seq_len; ++position) {
-            if (position >= sequence_length) {
-                logits_cpu[token][position] = invalid_value;
-                continue;
-            }
-            const int64_t page_index = page_table_cpu[token][position / page_size].item<int64_t>();
-            const int64_t page_offset = position % page_size;
-            if (page_index < 0 || page_index >= cache_blocks) {
-                logits_cpu[token][position] = invalid_value;
-                continue;
-            }
-            auto packed_key = cache_pages[page_index][page_offset][0];
-            auto key = packed_key.slice(0, 0, kC4IndexerHeadDim).to(at::kFloat);
-            const float key_scale = packed_key
-                                        .slice(0, kC4IndexerHeadDim, kC4IndexerHeadDim + kC4IndexerScaleBytes)
-                                        .view(at::kFloat)
-                                        .item<float>();
-            logits_cpu[token][position] =
-                at::dot(query_vector[token], key).item<float>() * key_scale;
-        }
+    if (logits_at.dim() != 2 || logits_at.size(0) < tokens || logits_at.size(1) < max_c4_seq_len ||
+        logits_at.scalar_type() != at::kFloat || max_c4_seq_len <= 0) {
+        throw std::runtime_error("deepseek_v4_c4_paged_mqa_logits_ logits workspace shape mismatch.");
     }
+    const float invalid_value = clean_logits ? -std::numeric_limits<float>::infinity() : 0.0f;
 
-    logits_at.copy_(logits_cpu);
+    /* weighted sum over indexer heads: [T, 1, H] x [T, H, 128] -> [T, 128] (fp32) */
+    auto query_vector = at::matmul(weights_at.unsqueeze(1), q_at).squeeze(1);
+    /* writer layout per page: page_size x 128 B of fp8 keys, then page_size x 4 B of fp32 scales */
+    auto key_rows = cache_at.view({cache_blocks * (page_bytes / kC4IndexerHeadDim), kC4IndexerHeadDim});                       /* u8 [blocks*66, 128] */
+    auto scale_flat = cache_at.view({cache_blocks * (page_bytes / kC4IndexerScaleBytes), kC4IndexerScaleBytes})
+                          .view(at::kFloat)
+                          .reshape({-1});                                                                                      /* fp32 [blocks*2112] */
+    const int64_t key_rows_per_page = page_bytes / kC4IndexerHeadDim;                                                         /* 66 */
+    const int64_t scales_per_page = page_bytes / kC4IndexerScaleBytes;                                                        /* 2112 */
+    const int64_t scale_row_in_page = scale_offset_in_page / kC4IndexerScaleBytes;                                             /* 2048 */
+    auto positions = at::arange(max_c4_seq_len, seq_lens_at.options());                     /* [L] */
+    auto page_ids = (positions / page_size).to(at::kLong);                                 /* exact for non-negative ints */
+    auto offsets = positions - page_ids * page_size;
+    constexpr int64_t kChunk = 64;
+    for (int64_t t0 = 0; t0 < tokens; t0 += kChunk) {
+        const int64_t t1 = std::min<int64_t>(tokens, t0 + kChunk);
+        const int64_t rows_n = t1 - t0;
+        auto pages = page_table_at.slice(0, t0, t1).index_select(1, page_ids);               /* [c, L] */
+        auto page_ok = (pages >= 0) & (pages < cache_blocks);
+        auto valid = page_ok & (positions.unsqueeze(0) < seq_lens_at.slice(0, t0, t1).unsqueeze(1)); /* [c, L] */
+        auto pages_safe = pages.clamp(0, cache_blocks - 1);
+        auto key_rows_safe = (pages_safe * key_rows_per_page + offsets).reshape({-1});
+        auto scale_rows_safe = (pages_safe * scales_per_page + scale_row_in_page + offsets).reshape({-1});
+        auto keys = key_rows.index_select(0, key_rows_safe)
+                        .view({rows_n, max_c4_seq_len, kC4IndexerHeadDim})
+                        .view(at::ScalarType::Float8_e4m3fn)
+                        .to(at::kFloat);                                                     /* [c, L, 128] */
+        auto scales = scale_flat.index_select(0, scale_rows_safe).view({rows_n, max_c4_seq_len}); /* [c, L] */
+        auto dots = at::matmul(keys, query_vector.slice(0, t0, t1).unsqueeze(2)).squeeze(2);  /* [c, L] */
+        auto chunk = at::where(valid, dots * scales, at::full({}, invalid_value, dots.options()));
+        logits_at.slice(0, t0, t1).slice(1, 0, max_c4_seq_len).copy_(chunk);
+    }
 }
 #endif
 

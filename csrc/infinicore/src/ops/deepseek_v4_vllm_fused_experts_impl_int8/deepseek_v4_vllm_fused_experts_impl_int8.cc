@@ -10,6 +10,7 @@
 #include "infinicore/ops/deepseek_v4_fused_experts_impl_int8_marlin.hpp"
 
 #include "infinicore/device.hpp"
+#include "infinicore/utils/rank_sync.hpp"
 
 #ifdef ENABLE_ATEN
 #include "infinicore/adaptor/aten_adaptor.hpp"
@@ -117,7 +118,13 @@ void deepseek_v4_vllm_fused_experts_impl_int8_(Tensor output,
         topk_weights_at = topk_weights_at * static_cast<float>(routed_scaling_factor);
     }
 
-    auto result = hpcc_outplace_fused_experts_op().call(
+    /* ranksync (2026-12-04): all rank threads rendezvous before this Python-kernel (GIL) section; the torch
+     * dispatcher takes the interpreter lock inside the call. See infinicore/utils/rank_sync.hpp. */
+    infinicore::rank_sync::before_python_section();
+    at::Tensor result;
+    {
+        infinicore::rank_sync::TurnGuard turn(infinicore::rank_sync::python_turn());
+        result = hpcc_outplace_fused_experts_op().call(
         hidden_at,
         w1_at,
         w2_at,
@@ -144,7 +151,8 @@ void deepseek_v4_vllm_fused_experts_impl_int8_(Tensor output,
         block_shape,
         none_tensor, // w1_bias
         none_tensor  // w2_bias
-    );
+        );
+    } /* ranksync v2: python turn released */
 
     auto output_at = infinicore::adaptor::to_aten_tensor(output);
     (void)inplace; // vLLM's op is outplace; we always copy into the caller's output
