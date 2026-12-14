@@ -8,6 +8,7 @@
 #include "ops/embedding.hpp"
 #include "ops/linear.hpp"
 #include "ops/matmul.hpp"
+#include "ops/mha_kvcache.hpp"
 #include "ops/mul.hpp"
 #include "ops/mul_scalar.hpp"
 #include "ops/random_sample.hpp"
@@ -28,6 +29,7 @@ inline void bind(py::module &m) {
     bind_embedding(m);
     bind_linear(m);
     bind_matmul(m);
+    bind_mha_kvcache(m);
     bind_mul(m);
     bind_mul_scalar(m);
     bind_random_sample(m);

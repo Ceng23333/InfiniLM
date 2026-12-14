@@ -132,3 +132,27 @@ def rotary_embedding(positions, query, key, cos_sin_cache, head_size, is_neox,
         inverse,
     )
     return query if key is None else (query, key)
+
+
+def mha_kvcache(q, k_cache, v_cache, seqlens_k, block_table, scale,
+                alibi_slopes=None, *, out=None):
+    """Flash-attention KV-cache decode over a paged KV cache (M15 E2).
+
+    q [B, Tq, H, D]; k/v caches [NB, BS, KVH, D] (paged layout);
+    seqlens_k [B] int32 = total KV length per request;
+    block_table [B, max_blocks] int32; scale = 1/sqrt(head_size).
+    """
+    raw_alibi = None if alibi_slopes is None else _unwrap(alibi_slopes)
+    arguments = (
+        _unwrap(q),
+        _unwrap(k_cache),
+        _unwrap(v_cache),
+        _unwrap(seqlens_k),
+        _unwrap(block_table),
+        raw_alibi,
+        scale,
+    )
+    if out is None:
+        return Tensor(_infinicore.mha_kvcache(*arguments))
+    _infinicore.mha_kvcache_(_unwrap(out), *arguments)
+    return out

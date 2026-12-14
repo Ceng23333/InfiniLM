@@ -801,6 +801,7 @@ class AsyncLLMEngine:
         weight_load_mode: str = "async",
         use_legacy_moe: bool = False,
         enable_prefix_caching: bool = True,
+        model_backend: str = "native",
     ):
         """Initialize AsyncLLMEngine.
 
@@ -828,6 +829,7 @@ class AsyncLLMEngine:
             weight_load_mode: Weight loading mode across tensor-parallel workers.
         """
         config = EngineConfig(
+            model_backend=model_backend,
             model_path=model_path,
             draft_model_path=draft_model_path,
             num_draft_tokens=num_draft_tokens,

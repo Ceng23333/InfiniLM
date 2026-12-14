@@ -52,6 +52,9 @@ class BaseConfig:
 
         self.parser = argparse.ArgumentParser(description="InfiniLM Unified Config")
         self._add_common_args()
+        # M15 W3': the model_backend seam knob (additive; the M4-S1 shim slot is the designed consumer —
+        # model_runner duck-typed InferEngine position).
+        self.parser.add_argument("--model-backend", default="native")
         self.args, self.extra = self.parser.parse_known_args()
 
         if self.extra:
@@ -82,6 +85,7 @@ class BaseConfig:
         self.pre_transpose = self.args.pre_transpose
         self.num_blocks = self.args.num_blocks
         self.block_size = self.args.block_size
+        self.model_backend = self.args.model_backend
         self.max_cache_len = self.args.max_cache_len
         self.kv_cache_dtype = self.args.kv_cache_dtype
         self.skip_load = self.args.skip_load

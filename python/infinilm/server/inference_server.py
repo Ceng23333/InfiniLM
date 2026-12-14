@@ -139,8 +139,10 @@ class InferenceServer:
         ignore_eos: bool = False,
         kv_transfer_config: Optional[KVTransferConfig] = None,
         enable_prefix_caching: bool = True,
+        model_backend: str = "native",
         pre_transpose: bool = False,
     ):
+        self.model_backend = model_backend  # M15 W3' seam knob
         """Initialize inference server.
 
         Args:
@@ -252,6 +254,7 @@ class InferenceServer:
                 weight_load_mode=self.weight_load_mode,
                 kv_transfer_config=self.kv_transfer_config,
                 enable_prefix_caching=self.enable_prefix_caching,
+                model_backend=self.model_backend,
                 pre_transpose=self.pre_transpose,
             )
             self.engine.start()
@@ -840,6 +843,7 @@ def main():
 
     server = InferenceServer(
         model_path=cfg.model,
+        model_backend=cfg.model_backend,
         device=device,
         dtype=cfg.dtype,
         tensor_parallel_size=cfg.tp,
