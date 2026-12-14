@@ -1,1 +1,0 @@
-"""Mooncake KV connector package."""
