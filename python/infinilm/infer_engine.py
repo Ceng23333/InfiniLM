@@ -1,5 +1,6 @@
 import json
 import os
+import sys
 import time
 from dataclasses import dataclass
 
@@ -140,6 +141,39 @@ def read_hf_config(model_path):
         raise ValueError(
             f"`model_type` is not specified in the config file `{config_path}`."
         )
+
+    # IrModel: config.json carries "ir_model": "<plan.json path>" instead of a
+    # per-architecture model_type. The plan's embedded HF config block is merged
+    # in so downstream checks (dtype/cache/rope) see real values; the C++ factory
+    # re-validates the plan fail-closed (PlanDecline) before any allocation.
+    if "ir_model" in config_dict:
+        plan_path = config_dict["ir_model"]
+        if not os.path.isabs(plan_path):
+            plan_path = os.path.join(model_path, plan_path)
+        try:
+            with open(plan_path, "r") as f:
+                plan = json.load(f)
+        except (OSError, ValueError) as exc:
+            raise ValueError(
+                f"`ir_model` plan file `{plan_path}` could not be read: {exc}"
+            ) from exc
+        plan_config = plan.get("config") or {}
+        for key, value in plan_config.items():
+            config_dict.setdefault(key, value)
+        config_dict["original_model_type"] = config_dict.get(
+            "model_type", plan_config.get("model_type", "ir_model")
+        )
+        config_dict["model_type"] = "ir_model"
+        if os.environ.get("INFINILM_IR_MODEL_LOG", "1") == "1":
+            sys.stderr.write(
+                "[infinilm-ir-model] plan=%s sha=%s layers=%s kinds=%s\n"
+                % (
+                    plan_path,
+                    plan.get("plan_sha256", "?"),
+                    plan.get("num_layers", "?"),
+                    json.dumps(plan.get("layer_kinds", {}), sort_keys=True),
+                )
+            )
 
     if config_dict.get("model_type") == "minicpm":
         model_dir_name = os.path.basename(os.path.normpath(model_path)).lower()
