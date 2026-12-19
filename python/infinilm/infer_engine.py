@@ -165,13 +165,17 @@ def read_hf_config(model_path):
         )
         config_dict["model_type"] = "ir_model"
         if os.environ.get("INFINILM_IR_MODEL_LOG", "1") == "1":
+            native_block = plan.get("native") or {}
             sys.stderr.write(
                 "[infinilm-ir-model] plan=%s sha=%s layers=%s kinds=%s\n"
                 % (
                     plan_path,
-                    plan.get("plan_sha256", "?"),
-                    plan.get("num_layers", "?"),
-                    json.dumps(plan.get("layer_kinds", {}), sort_keys=True),
+                    native_block.get("plan_sha256", plan.get("plan_sha256", "?")),
+                    native_block.get("num_layers", plan.get("num_layers", "?")),
+                    json.dumps(
+                        native_block.get("layer_kinds", plan.get("layer_kinds", {})),
+                        sort_keys=True,
+                    ),
                 )
             )
 
