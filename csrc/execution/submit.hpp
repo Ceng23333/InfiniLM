@@ -11,8 +11,11 @@
 #include <stdexcept>
 #include <tuple>
 #include <type_traits>
+#include <typeinfo>
 #include <utility>
 #include <vector>
+#include <cstdio>
+#include <cstdlib>
 
 namespace infinilm::execution {
 
@@ -153,6 +156,9 @@ void submit(infinilm::runtime::Runtime &runtime, RecordingPolicy policy,
     runtime.assertOwnerThread();
     (detail::check_owner(runtime, args), ...);
     infini::rt::DeviceGuard guard{runtime.device().type(), runtime.device().index(), true};
+    if (std::getenv("INFINILM_TRACE_SUBMIT")) {
+        std::fprintf(stderr, "[submit] %s\n", typeid(OpsKey).name());
+    }
     const auto views = std::make_tuple(detail::view(args)...);
     if (!runtime.isGraphRecording()) {
         detail::RuntimeWorkspaceHandle handle{runtime};
