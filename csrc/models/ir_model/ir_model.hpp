@@ -145,22 +145,14 @@ private:
  *                 Qwen3MoeExperts + FusedMoE; stacked per-expert params, IR-M2).
  * Anything else declines in the factory gate (PlanDecline).
  */
-class PlanFFN : public infinilm::weights::ModelWeights {
+// IR-M1 dense: PlanFFN IS layers::mlp::MLP (the ctor signatures match the
+// TextDecoderLayer contract exactly), so the weight tree is native-identical by
+// construction — no extra child level, same gate_proj/up_proj/down_proj names.
+// The MoE alternative (moe_softmax) is IR-M2 scope and is declined at the gate
+// until its 0.30 binding lands; PlanFFN will grow the dispatch there.
+class PlanFFN : public infinilm::layers::mlp::MLP {
 public:
-    PlanFFN(infinilm::runtime::Runtime &runtime, std::shared_ptr<config::ModelConfig> model_config,
-            size_t layer_idx, const engine::distributed::RankInfo &rank_info,
-            backends::AttentionBackend attention_backend, const layers::moe::EPConfig &ep_config);
-
-    infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime,
-                                      const infinilm::runtime::Tensor &hidden_states) const;
-
-    enum class Kind { Dense, MoE };
-    Kind kind() const { return kind_; }
-
-protected:
-    Kind kind_{Kind::Dense};
-    std::shared_ptr<infinilm::layers::mlp::MLP> dense_;
-    std::shared_ptr<infinilm::models::qwen3_moe::Qwen3MoeSparseMoeBlock> moe_;
+    using infinilm::layers::mlp::MLP::MLP;
 };
 
 using PlanDecoderLayer = infinilm::layers::causal_lm_templates::TextDecoderLayer<PlanAttention, PlanFFN>;

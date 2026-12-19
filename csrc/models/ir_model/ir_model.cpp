@@ -1,4 +1,5 @@
 #include "ir_model.hpp"
+#include "plan_sha.hpp"
 
 #include "../../execution/submit.hpp"
 #include "../../global_state/global_state.hpp"
@@ -35,93 +36,39 @@ namespace {
 // Plan IR access: the parsed plan is stashed in the ModelConfig JSON under
 // "ir_model_plan" by create_ir_model_config, so per-layer instances read their
 // block by layer_idx without any process-global state.
+//
+// The real plan file's top level is {schema, provenance, config, inputs,
+// weights, nodes, outputs, lowered, native}. Everything the gate and the
+// per-layer classes consume — model_type, supported, unsupported,
+// missing_config, num_layers, layer_kinds, layers{...}, fused_weights,
+// plan_sha256 — lives inside the embedded `native` block.
 // ---------------------------------------------------------------------------
 
-const nlohmann::json &plan_block(const std::shared_ptr<config::ModelConfig> &model_config) {
+// The embedded `native` block (declines if absent or not an object).
+const nlohmann::json &native_block(const std::shared_ptr<config::ModelConfig> &model_config) {
     const auto &json = model_config->get_config_json();
-    const auto it = json.find("ir_model_plan");
-    if (it == json.end() || !it->is_object()) {
-        throw std::runtime_error("infinilm::models::ir_model: config is missing the embedded ir_model_plan block");
+    const auto plan_it = json.find("ir_model_plan");
+    if (plan_it == json.end() || !plan_it->is_object()) {
+        throw std::invalid_argument("infinilm::models::ir_model: config is missing the embedded ir_model_plan block");
     }
-    return *it;
+    const auto native_it = plan_it->find("native");
+    if (native_it == plan_it->end() || !native_it->is_object()) {
+        throw std::invalid_argument("infinilm::models::ir_model: plan is missing the embedded 'native' block");
+    }
+    return *native_it;
 }
 
 nlohmann::json layer_plan(const std::shared_ptr<config::ModelConfig> &model_config, size_t layer_idx) {
-    const auto &plan = plan_block(model_config);
-    const auto layers_it = plan.find("layers");
-    if (layers_it == plan.end() || !layers_it->is_object()) {
-        throw std::runtime_error("infinilm::models::ir_model: plan is missing the per-layer 'layers' map");
+    const auto &native = native_block(model_config);
+    const auto layers_it = native.find("layers");
+    if (layers_it == native.end() || !layers_it->is_object()) {
+        throw std::invalid_argument("infinilm::models::ir_model: plan native block is missing the per-layer 'layers' map");
     }
     const auto layer_it = layers_it->find(std::to_string(layer_idx));
     if (layer_it == layers_it->end() || !layer_it->is_object()) {
-        throw std::runtime_error("infinilm::models::ir_model: plan has no block for layer " + std::to_string(layer_idx));
+        throw std::invalid_argument("infinilm::models::ir_model: plan has no block for layer " + std::to_string(layer_idx));
     }
     return *layer_it;
-}
-
-// ---------------------------------------------------------------------------
-// Local sha256 (no helper exists in the repo): compact public-domain-style
-// implementation over the raw file bytes; 32-byte digest rendered as lowercase
-// hex. Used to pin the plan artifact into the model config.
-// ---------------------------------------------------------------------------
-
-constexpr uint32_t kSha256K[64] = {
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2};
-
-inline uint32_t sha_rotr(uint32_t x, uint32_t n) { return (x >> n) | (x << (32 - n)); }
-
-std::string sha256_hex(const std::vector<uint8_t> &data) {
-    uint32_t h[8] = {0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
-                     0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19};
-    std::vector<uint8_t> msg = data;
-    const uint64_t bit_len = static_cast<uint64_t>(msg.size()) * 8;
-    msg.push_back(0x80);
-    while (msg.size() % 64 != 56) {
-        msg.push_back(0x00);
-    }
-    for (int i = 7; i >= 0; --i) {
-        msg.push_back(static_cast<uint8_t>((bit_len >> (8 * i)) & 0xFF));
-    }
-    std::vector<uint8_t> block(64);
-    for (size_t off = 0; off < msg.size(); off += 64) {
-        uint32_t w[64];
-        for (int t = 0; t < 16; ++t) {
-            w[t] = (static_cast<uint32_t>(msg[off + 4 * t]) << 24) |
-                   (static_cast<uint32_t>(msg[off + 4 * t + 1]) << 16) |
-                   (static_cast<uint32_t>(msg[off + 4 * t + 2]) << 8) |
-                   static_cast<uint32_t>(msg[off + 4 * t + 3]);
-        }
-        for (int t = 16; t < 64; ++t) {
-            const uint32_t s0 = sha_rotr(w[t - 15], 7) ^ sha_rotr(w[t - 15], 18) ^ (w[t - 15] >> 3);
-            const uint32_t s1 = sha_rotr(w[t - 2], 17) ^ sha_rotr(w[t - 2], 19) ^ (w[t - 2] >> 10);
-            w[t] = w[t - 16] + s0 + w[t - 7] + s1;
-        }
-        uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
-        for (int t = 0; t < 64; ++t) {
-            const uint32_t S1 = sha_rotr(e, 6) ^ sha_rotr(e, 11) ^ sha_rotr(e, 25);
-            const uint32_t ch = (e & f) ^ (~e & g);
-            const uint32_t temp1 = hh + S1 + ch + kSha256K[t] + w[t];
-            const uint32_t S0 = sha_rotr(a, 2) ^ sha_rotr(a, 13) ^ sha_rotr(a, 22);
-            const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-            const uint32_t temp2 = S0 + maj;
-            hh = g; g = f; f = e; e = d + temp1;
-            d = c; c = b; b = a; a = temp1 + temp2;
-        }
-        h[0] += a; h[1] += b; h[2] += c; h[3] += d;
-        h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
-    }
-    char hex[65];
-    for (int i = 0; i < 8; ++i) {
-        std::snprintf(hex + 8 * i, 9, "%08x", h[i]);
-    }
-    return std::string(hex, 64);
 }
 
 // ---------------------------------------------------------------------------
@@ -167,32 +114,46 @@ std::string plan_path_for(const std::shared_ptr<config::ModelConfig> &model_conf
 // The PlanDecline contract: validate the whole plan BEFORE any allocation or
 // device init. STRICT is on unless unset/"" — and even any other value is
 // treated as strict: the flag exists but never disables the gate.
-void validate_plan_or_decline(const nlohmann::json &plan, const std::string &path, const std::string &sha) {
+//
+// All validated fields live in the embedded `native` block (model_type,
+// supported, unsupported, missing_config, plan_sha256, num_layers, layer_kinds,
+// layers{...}). `content_sha` is the canonical content digest
+// (plan_sha::canonical_plan_sha256) the builder pinned into
+// provenance["plan_sha256"].
+void validate_plan_or_decline(const nlohmann::json &plan, const std::string &path, const std::string &content_sha) {
     (void)env_or("INFINILM_IR_MODEL_STRICT", "1"); // recorded knob; gate below is unconditional.
-    const std::string why_prefix = "plan '" + path + "' (sha256 " + sha + ")";
+    const std::string why_prefix = "plan '" + path + "'";
 
-    const auto model_type_it = plan.find("model_type");
-    if (model_type_it == plan.end() || !model_type_it->is_string() || model_type_it->get<std::string>() != "ir_model") {
-        plan_decline(why_prefix + ": model_type is not \"ir_model\"", plan);
+    const auto native_it = plan.find("native");
+    if (native_it == plan.end() || !native_it->is_object()) {
+        throw std::invalid_argument("infinilm::models::ir_model: PlanDecline — " + why_prefix +
+                                    ": embedded 'native' block missing or not an object");
     }
-    const auto supported_it = plan.find("supported");
-    if (supported_it == plan.end() || !supported_it->is_boolean() || !supported_it->get<bool>()) {
-        plan_decline(why_prefix + ": supported != true", plan);
+    const nlohmann::json &native = *native_it;
+
+    const auto model_type_it = native.find("model_type");
+    if (model_type_it == native.end() || !model_type_it->is_string() || model_type_it->get<std::string>() != "ir_model") {
+        plan_decline(why_prefix + ": native.model_type is not \"ir_model\"", native);
+    }
+    const auto supported_it = native.find("supported");
+    if (supported_it == native.end() || !supported_it->is_boolean() || !supported_it->get<bool>()) {
+        plan_decline(why_prefix + ": native.supported != true", native);
     }
     for (const char *key : {"unsupported", "missing_config"}) {
-        const auto it = plan.find(key);
-        if (it != plan.end() && it->is_array() && !it->empty()) {
-            plan_decline(why_prefix + ": non-empty " + key, plan);
+        const auto it = native.find(key);
+        if (it != native.end() && it->is_array() && !it->empty()) {
+            plan_decline(why_prefix + ": non-empty native." + key, native);
         }
     }
-    const auto sha_it = plan.find("plan_sha256");
-    if (sha_it != plan.end() && sha_it->is_string() && sha_it->get<std::string>() != sha) {
+    const auto sha_it = native.find("plan_sha256");
+    if (sha_it != native.end() && sha_it->is_string() && sha_it->get<std::string>() != content_sha) {
         throw std::invalid_argument("infinilm::models::ir_model: PlanDecline — " + why_prefix +
-                                    ": plan_sha256 mismatch (artifact pins " + sha_it->get<std::string>() + ")");
+                                    ": native.plan_sha256 mismatch (artifact pins " + sha_it->get<std::string>() +
+                                    ", canonical content sha is " + content_sha + ")");
     }
-    const auto num_layers_it = plan.find("num_layers");
-    if (num_layers_it == plan.end() || !num_layers_it->is_number_integer() || num_layers_it->get<int64_t>() <= 0) {
-        plan_decline(why_prefix + ": num_layers missing or invalid", plan);
+    const auto num_layers_it = native.find("num_layers");
+    if (num_layers_it == native.end() || !num_layers_it->is_number_integer() || num_layers_it->get<int64_t>() <= 0) {
+        plan_decline(why_prefix + ": native.num_layers missing or invalid", native);
     }
     const size_t num_layers = static_cast<size_t>(num_layers_it->get<int64_t>());
 
@@ -200,42 +161,44 @@ void validate_plan_or_decline(const nlohmann::json &plan, const std::string &pat
     const std::set<std::string> ffn_vocab{"dense", "moe_softmax"};
     auto validate_kind = [&](const char *block, const std::set<std::string> &vocab, const nlohmann::json &kinds) {
         if (!kinds.is_array() || kinds.empty()) {
-            plan_decline(why_prefix + ": layer_kinds." + block + " missing or empty", plan);
+            plan_decline(why_prefix + ": native.layer_kinds." + block + " missing or empty", native);
         }
         for (const auto &kind : kinds) {
             if (!kind.is_string() || vocab.count(kind.get<std::string>()) == 0) {
-                plan_decline(why_prefix + ": " + block + " kind '" + kind.dump() + "' outside the vocabulary", plan);
+                plan_decline(why_prefix + ": native.layer_kinds." + block + " kind '" + kind.dump() +
+                                 "' outside the vocabulary",
+                             native);
             }
         }
     };
-    const auto layer_kinds_it = plan.find("layer_kinds");
-    if (layer_kinds_it == plan.end() || !layer_kinds_it->is_object()) {
-        plan_decline(why_prefix + ": layer_kinds missing", plan);
+    const auto layer_kinds_it = native.find("layer_kinds");
+    if (layer_kinds_it == native.end() || !layer_kinds_it->is_object()) {
+        plan_decline(why_prefix + ": native.layer_kinds missing", native);
     }
     validate_kind("attention", attention_vocab, layer_kinds_it->value("attention", nlohmann::json::array()));
     validate_kind("ffn", ffn_vocab, layer_kinds_it->value("ffn", nlohmann::json::array()));
 
-    const auto layers_it = plan.find("layers");
-    if (layers_it == plan.end() || !layers_it->is_object()) {
-        plan_decline(why_prefix + ": per-layer 'layers' map missing", plan);
+    const auto layers_it = native.find("layers");
+    if (layers_it == native.end() || !layers_it->is_object()) {
+        plan_decline(why_prefix + ": per-layer native.layers map missing", native);
     }
     bool has_moe = false;
     for (size_t i = 0; i < num_layers; ++i) {
         const auto layer_it = layers_it->find(std::to_string(i));
         if (layer_it == layers_it->end() || !layer_it->is_object()) {
-            plan_decline(why_prefix + ": per-layer block for layer " + std::to_string(i) + " missing", plan);
+            plan_decline(why_prefix + ": per-layer block for layer " + std::to_string(i) + " missing", native);
         }
         const auto attn_it = layer_it->find("attention");
         if (attn_it == layer_it->end() || !attn_it->is_object() ||
             !attn_it->contains("kind") || !(*attn_it)["kind"].is_string() ||
             attention_vocab.count((*attn_it)["kind"].get<std::string>()) == 0) {
-            plan_decline(why_prefix + ": layer " + std::to_string(i) + " attention kind outside {gqa}", plan);
+            plan_decline(why_prefix + ": layer " + std::to_string(i) + " attention kind outside {gqa}", native);
         }
         const auto ffn_it = layer_it->find("ffn");
         if (ffn_it == layer_it->end() || !ffn_it->is_object() ||
             !ffn_it->contains("kind") || !(*ffn_it)["kind"].is_string() ||
             ffn_vocab.count((*ffn_it)["kind"].get<std::string>()) == 0) {
-            plan_decline(why_prefix + ": layer " + std::to_string(i) + " ffn kind outside {dense, moe_softmax}", plan);
+            plan_decline(why_prefix + ": layer " + std::to_string(i) + " ffn kind outside {dense, moe_softmax}", native);
         }
         if ((*ffn_it)["kind"].get<std::string>() == "moe_softmax") {
             has_moe = true;
@@ -245,20 +208,26 @@ void validate_plan_or_decline(const nlohmann::json &plan, const std::string &pat
     // Every layer must be expressible by the templates this build instantiates:
     // dense layers require the fused GateUp layout (layers::mlp::MLP is fused-only).
     for (size_t i = 0; i < num_layers; ++i) {
-        const nlohmann::json layer = layers_it->at(std::to_string(i));
-        const auto &ffn = layer.at("ffn");
-        if (ffn.value("kind", std::string()) == "dense" && !(ffn.contains("fused_gate_up") && ffn["fused_gate_up"].get<bool>())) {
-            plan_decline(why_prefix + ": layer " + std::to_string(i) + " dense ffn without fused_gate_up is not supported by layers::mlp::MLP", plan);
+        const auto layer_it = layers_it->find(std::to_string(i));
+        const auto ffn_it = layer_it->find("ffn");
+        if (ffn_it->value("kind", std::string()) == "dense" &&
+            !(ffn_it->contains("fused_gate_up") && (*ffn_it)["fused_gate_up"].get<bool>())) {
+            plan_decline(why_prefix + ": layer " + std::to_string(i) + " dense ffn without fused_gate_up is not supported by layers::mlp::MLP", native);
         }
-        if (ffn.value("down_proj", std::string("row")) != "row") {
-            plan_decline(why_prefix + ": layer " + std::to_string(i) + " ffn down_proj must be 'row'", plan);
+        if (ffn_it->value("down_proj", std::string("row")) != "row") {
+            plan_decline(why_prefix + ": layer " + std::to_string(i) + " ffn down_proj must be 'row'", native);
         }
     }
 
     // MoE layers need the qwen3_moe geometry in the merged config.
     if (has_moe) {
+        // IR-M1 dense scope (contract §3.7): moe_softmax is in the plan
+        // vocabulary but its runtime path (the vllm-0.30 MoE binding) is IR-M2
+        // scope — decline fail-closed rather than build a plan the engine
+        // cannot execute on any device.
+        plan_decline(why_prefix + ": moe_softmax layers are not supported until IR-M2 (the vllm-0.30 MoE binding)", native);
         // Checked AFTER the config merge in create_ir_model_config (keys may
-        // come from the plan's embedded config block).
+        // come from the plan's top-level config block).
     }
 }
 
@@ -303,16 +272,32 @@ void merge_plan_config(const std::shared_ptr<config::ModelConfig> &model_config,
     json["model_type"] = "ir_model";
 }
 
-void log_provenance(const std::string &path, const std::string &sha, const nlohmann::json &plan) {
+void log_provenance(const std::string &path, const std::string &integrity_sha, const std::string &content_sha,
+                    const nlohmann::json &plan) {
     if (!log_enabled()) {
         return;
     }
+    const auto native_it = plan.find("native");
+    if (native_it == plan.end() || !native_it->is_object()) {
+        return; // gate already declined before this point
+    }
+    const nlohmann::json &native = *native_it;
     std::string attention_kinds, ffn_kinds;
     bool fused_qkv = true, qk_norm = true, fused_gate_up = true;
-    const auto &layers = plan.at("layers");
-    const size_t num_layers = static_cast<size_t>(plan.at("num_layers").get<int64_t>());
+    const auto layers_it = native.find("layers");
+    const auto num_layers_it = native.find("num_layers");
+    if (layers_it == native.end() || !layers_it->is_object() ||
+        num_layers_it == native.end() || !num_layers_it->is_number_integer()) {
+        return;
+    }
+    const auto &layers = *layers_it;
+    const size_t num_layers = static_cast<size_t>(num_layers_it->get<int64_t>());
     for (size_t i = 0; i < num_layers; ++i) {
-        const auto &layer = layers.at(std::to_string(i));
+        const auto layer_it = layers.find(std::to_string(i));
+        if (layer_it == layers.end()) {
+            return;
+        }
+        const auto &layer = *layer_it;
         attention_kinds += layer.at("attention").value("kind", std::string("?")) + (i + 1 < num_layers ? "," : "");
         ffn_kinds += layer.at("ffn").value("kind", std::string("?")) + (i + 1 < num_layers ? "," : "");
         fused_qkv = fused_qkv && layer.at("attention").value("fused_qkv", true);
@@ -322,11 +307,12 @@ void log_provenance(const std::string &path, const std::string &sha, const nlohm
         }
     }
     std::string unsupported;
-    const auto uns_it = plan.find("unsupported");
-    if (uns_it != plan.end() && uns_it->is_array()) {
+    const auto uns_it = native.find("unsupported");
+    if (uns_it != native.end() && uns_it->is_array()) {
         unsupported = uns_it->dump();
     }
-    std::cerr << "[infinilm::ir_model] plan=" << path << " sha256=" << sha
+    std::cerr << "[infinilm::ir_model] plan=" << path
+              << " sha256=" << integrity_sha << " content_sha256=" << content_sha
               << " num_layers=" << num_layers
               << " attention_kinds=[" << attention_kinds << "] ffn_kinds=[" << ffn_kinds << "]"
               << " fused_qkv=" << (fused_qkv ? 1 : 0) << " qk_norm=" << (qk_norm ? 1 : 0)
@@ -626,52 +612,6 @@ PlanAttention::forward_split_fused_qk_rms_norm_(infinilm::runtime::Runtime &runt
 #endif
 
 // ---------------------------------------------------------------------------
-// PlanFFN — run-time polymorphic per layer_idx.
-// ---------------------------------------------------------------------------
-
-PlanFFN::PlanFFN(infinilm::runtime::Runtime &runtime, std::shared_ptr<config::ModelConfig> model_config,
-                 size_t layer_idx, const engine::distributed::RankInfo &rank_info,
-                 backends::AttentionBackend attention_backend, const layers::moe::EPConfig &ep_config) {
-    models::validate_runtime_construction(model_config, runtime, rank_info);
-    try {
-        const nlohmann::json layer = layer_plan(model_config, layer_idx);
-        const auto &ffn = layer.at("ffn");
-        const std::string kind = ffn.value("kind", std::string());
-        if (kind == "dense") {
-            kind_ = Kind::Dense;
-            dense_ = this->bind_child("dense", std::make_shared<infinilm::layers::mlp::MLP>(
-                          runtime, model_config, layer_idx, rank_info, attention_backend, ep_config));
-        } else if (kind == "moe_softmax") {
-            kind_ = Kind::MoE;
-            moe_ = this->bind_child("moe", std::make_shared<infinilm::models::qwen3_moe::Qwen3MoeSparseMoeBlock>(
-                                        runtime, model_config, layer_idx, rank_info, attention_backend, ep_config));
-        } else {
-            throw std::invalid_argument("infinilm::models::ir_model: PlanFFN declines ffn kind '" + kind +
-                                        "' (vocabulary: {dense, moe_softmax})");
-        }
-        if (runtime.device().type() != infinilm::runtime::Device::Type::kCpu) {
-            runtime.syncStream();
-        }
-    } catch (...) {
-        if (runtime.device().type() != infinilm::runtime::Device::Type::kCpu) {
-            try {
-                runtime.syncStream();
-            } catch (...) { std::terminate(); }
-        }
-        throw;
-    }
-}
-
-infinilm::runtime::Tensor PlanFFN::forward(infinilm::runtime::Runtime &runtime,
-                                           const infinilm::runtime::Tensor &hidden_states) const {
-    switch (kind_) {
-    case Kind::Dense:
-        return dense_->forward(runtime, hidden_states);
-    case Kind::MoE:
-        return moe_->forward(runtime, hidden_states);
-    }
-    throw std::logic_error("infinilm::models::ir_model: PlanFFN kind not configured");
-}
 
 // ---------------------------------------------------------------------------
 // create_ir_model_config — the factory gate (PlanDecline contract).
@@ -696,7 +636,7 @@ std::shared_ptr<config::ModelConfig> create_ir_model_config(std::shared_ptr<conf
     }
     const std::string contents((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
     const std::vector<uint8_t> bytes(contents.begin(), contents.end());
-    const std::string sha = sha256_hex(bytes);
+    const std::string integrity_sha = plan_sha::sha256_hex(bytes);
 
     nlohmann::json plan;
     try {
@@ -708,26 +648,60 @@ std::shared_ptr<config::ModelConfig> create_ir_model_config(std::shared_ptr<conf
     if (!plan.is_object()) {
         throw std::invalid_argument("infinilm::models::ir_model: PlanDecline — plan '" + path + "' is not a JSON object");
     }
+    // Canonical content digest: reproduces provenance["plan_sha256"] as the
+    // builder computed it — sha256(json.dumps(raw_plan, sort_keys=True)) over
+    // the plan WITHOUT "lowered" / "native" / provenance["plan_sha256"].
+    const std::string content_sha = plan_sha::canonical_plan_sha256(plan);
 
-    validate_plan_or_decline(plan, path, sha);
+    validate_plan_or_decline(plan, path, content_sha);
 
-    // Merge the embedded config block, stash the parsed plan for the per-layer
-    // classes, and pin the provenance.
+    // Merge the embedded config block (top-level `config`), stash the parsed
+    // plan for the per-layer classes, and pin BOTH digests: the file-bytes
+    // sha is the artifact integrity pin; the canonical content sha reproduces
+    // provenance["plan_sha256"] as the builder computed it.
     merge_plan_config(model_config, plan);
     auto &json = model_config->get_config_json();
     json["ir_model_plan"] = plan;
     json["ir_model_plan_path"] = path;
-    json["ir_model_plan_sha256"] = sha;
+    json["ir_model_plan_sha256"] = integrity_sha;
+    json["ir_model_plan_content_sha256"] = content_sha;
 
-    const size_t num_layers = static_cast<size_t>(plan.at("num_layers").get<int64_t>());
-    if (model_config->get<int64_t>("num_hidden_layers") != static_cast<int64_t>(num_layers)) {
-        throw std::invalid_argument("infinilm::models::ir_model: PlanDecline — plan num_layers " + std::to_string(num_layers) +
-                                    " != config num_hidden_layers " + std::to_string(model_config->get<int64_t>("num_hidden_layers")));
+    const auto native_it = plan.find("native");
+    if (native_it == plan.end() || !native_it->is_object()) {
+        throw std::invalid_argument("infinilm::models::ir_model: PlanDecline — plan '" + path +
+                                    "': embedded 'native' block missing or not an object");
+    }
+    const nlohmann::json &native = *native_it;
+    const auto num_layers_it = native.find("num_layers");
+    if (num_layers_it == native.end() || !num_layers_it->is_number_integer() || num_layers_it->get<int64_t>() <= 0) {
+        throw std::invalid_argument("infinilm::models::ir_model: PlanDecline — plan '" + path +
+                                    "': native.num_layers missing or invalid");
+    }
+    const size_t num_layers = static_cast<size_t>(num_layers_it->get<int64_t>());
+    if (!json.contains("num_hidden_layers") || !json["num_hidden_layers"].is_number_integer() ||
+        json["num_hidden_layers"].get<int64_t>() != static_cast<int64_t>(num_layers)) {
+        throw std::invalid_argument("infinilm::models::ir_model: PlanDecline — plan '" + path + "': native.num_layers " +
+                                    std::to_string(num_layers) + " != config num_hidden_layers " +
+                                    (json.contains("num_hidden_layers") && json["num_hidden_layers"].is_number_integer()
+                                         ? std::to_string(json["num_hidden_layers"].get<int64_t>())
+                                         : "<missing>"));
     }
 
+    const auto layers_it = native.find("layers");
+    if (layers_it == native.end() || !layers_it->is_object()) {
+        throw std::invalid_argument("infinilm::models::ir_model: PlanDecline — plan '" + path +
+                                    "': per-layer native.layers map missing");
+    }
     bool has_moe = false;
     for (size_t i = 0; i < num_layers; ++i) {
-        if (plan.at("layers").at(std::to_string(i)).at("ffn").value("kind", std::string()) == "moe_softmax") {
+        const auto layer_it = layers_it->find(std::to_string(i));
+        const auto ffn_it = layer_it != layers_it->end() ? layer_it->find("ffn") : layers_it->end();
+        if (layer_it == layers_it->end() || ffn_it == layer_it->end() || !ffn_it->is_object() ||
+            !ffn_it->contains("kind") || !(*ffn_it)["kind"].is_string()) {
+            throw std::invalid_argument("infinilm::models::ir_model: PlanDecline — plan '" + path +
+                                        "': missing ffn kind for layer " + std::to_string(i));
+        }
+        if ((*ffn_it)["kind"].get<std::string>() == "moe_softmax") {
             has_moe = true;
         }
     }
@@ -738,7 +712,7 @@ std::shared_ptr<config::ModelConfig> create_ir_model_config(std::shared_ptr<conf
         validate_dense_construction_metadata(model_config, "IrModel");
     }
 
-    log_provenance(path, sha, plan);
+    log_provenance(path, integrity_sha, content_sha, plan);
     return model_config;
 }
 
