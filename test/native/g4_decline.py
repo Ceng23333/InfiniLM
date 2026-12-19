@@ -75,6 +75,16 @@ def main() -> int:
     ok &= run_case("sha-mismatch", p3)
     ok &= run_case("strict-0-no-bypass", p1, extra_env={"INFINILM_IR_MODEL_STRICT": "0"})
 
+    # Case 5: missing config key — the builder records the gap in
+    # native.missing_config (gate contract: non-empty list declines).
+    p5 = os.path.join(plans, "g4-missing-config.json")
+    with open(CANONICAL_PLAN) as fh:
+        plan5 = json.load(fh)
+    plan5["native"]["missing_config"] = ["hidden_size"]
+    with open(p5, "w") as fh:
+        json.dump(plan5, fh)
+    ok &= run_case("missing-config-key", p5)
+
     print("## G4 RESULT:", "PASS" if ok else "FAIL")
     return 0 if ok else 1
 
