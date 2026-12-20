@@ -51,9 +51,6 @@ void Qwen3MoeTopKRouter::validate_runtime(infinilm::runtime::Runtime &runtime, c
     if (!hidden_states || hidden_states->device() != runtime.device() || weight_->device() != runtime.device()) {
         throw std::invalid_argument("Legacy MoE router input/weight device mismatch");
     }
-    if (runtime.isGraphRecording()) {
-        throw std::logic_error("Legacy MoE requires eager execution");
-    }
 }
 std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> Qwen3MoeTopKRouter::forward(infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &hidden_states) const {
     validate_runtime(runtime, hidden_states);

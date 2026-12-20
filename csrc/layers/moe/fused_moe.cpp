@@ -12,7 +12,8 @@
 namespace infinilm::layers::moe {
 
 FusedMoE::FusedMoE(infinilm::runtime::Runtime &runtime, std::shared_ptr<config::ModelConfig> model_config,
-                   const engine::distributed::RankInfo &rank_info, const layers::moe::EPConfig &ep_config, size_t layer_id) {
+                   const engine::distributed::RankInfo &rank_info, const layers::moe::EPConfig &ep_config, size_t layer_id,
+                   bool tp_sharded_experts) {
     runtime.assertOwnerThread();
     if (runtime.isGraphRecording()) {
         throw std::logic_error("FusedMoE construction requires eager Runtime");
@@ -45,20 +46,34 @@ FusedMoE::FusedMoE(infinilm::runtime::Runtime &runtime, std::shared_ptr<config::
 
         (void)layer_id;
 
+        // The packed weights handed to forward() come from the paired experts
+        // layer. With tp_sharded_experts (Qwen3MoeExperts convention), that
+        // layer stores ALL experts locally with the FFN intermediate sharded
+        // across TP — the runner, dispatcher and expert map must agree with
+        // that layout, so derive them from an all-local placement while the
+        // LocalAllReduce combine still reduces across the TP group.
+        const layers::moe::EPConfig runner_ep_config = tp_sharded_experts
+                                                           ? [&] {
+                                                                 layers::moe::EPConfig config = ep_config;
+                                                                 config.all_experts_local = true;
+                                                                 return config;
+                                                             }()
+                                                           : ep_config;
         const size_t num_experts = model_config->get<size_t>("num_experts");
-        const ExpertPlacement expert_placement = make_expert_placement(ep_config, num_experts);
+        const ExpertPlacement expert_placement = make_expert_placement(runner_ep_config, num_experts);
         const size_t hidden_size = model_config->get<size_t>("hidden_size");
         const size_t tp_size = static_cast<size_t>(rank_info.tp_size);
         const size_t intermediate_size = model_config->get<size_t>("moe_intermediate_size");
         size_t intermediate_size_per_partition = intermediate_size;
-        if (ep_config.backend == EPBackend::Disabled) {
+        const bool inter_tp_sharded = tp_sharded_experts || ep_config.backend == EPBackend::Disabled;
+        if (inter_tp_sharded) {
             if (intermediate_size % tp_size != 0) {
                 throw std::runtime_error("moe_intermediate_size must be divisible by tensor parallel world size");
             }
             intermediate_size_per_partition = intermediate_size / tp_size;
         }
 
-        dispatcher_ = make_dispatcher(ep_config, num_experts, rank_info);
+        dispatcher_ = make_dispatcher(runner_ep_config, num_experts, rank_info);
         runner_ = std::make_shared<CudaFusedMoeRunner>(
             expert_placement.local_num_experts,
             hidden_size,

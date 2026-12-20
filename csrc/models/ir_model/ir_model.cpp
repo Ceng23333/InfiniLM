@@ -635,7 +635,7 @@ PlanFFN::PlanFFN(infinilm::runtime::Runtime &runtime, std::shared_ptr<config::Mo
         moe_ = true;
         gate_ = this->bind_child("gate", std::make_shared<models::qwen3_moe::Qwen3MoeTopKRouter>(runtime, model_config, rank_info, ep_config));
         experts_ = this->bind_child("experts", std::make_shared<models::qwen3_moe::Qwen3MoeExperts>(runtime, model_config, rank_info, ep_config));
-        fused_moe_ = this->bind_child("fused_moe", std::make_shared<layers::moe::FusedMoE>(runtime, model_config, rank_info, ep_config, layer_idx));
+        fused_moe_ = this->bind_child("fused_moe", std::make_shared<layers::moe::FusedMoE>(runtime, model_config, rank_info, ep_config, layer_idx, /*tp_sharded_experts=*/true));
         if (runtime.device().type() != infinilm::runtime::Device::Type::kCpu) {
             runtime.syncStream();
         }

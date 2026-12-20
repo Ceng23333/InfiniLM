@@ -82,7 +82,7 @@ ExpertPlacement make_expert_placement(const EPConfig &config,
     if (global_num_experts == 0) {
         throw std::runtime_error("MoE expert placement requires at least one expert");
     }
-    if (config.backend == EPBackend::Disabled || config.ep_size == 1) {
+    if (config.backend == EPBackend::Disabled || config.ep_size == 1 || config.all_experts_local) {
         return ExpertPlacement{
             global_num_experts,
             global_num_experts,

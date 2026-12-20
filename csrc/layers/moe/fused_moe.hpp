@@ -14,8 +14,13 @@ namespace infinilm::layers::moe {
 
 class FusedMoE final : public infinilm::weights::ModelWeights {
 public:
+    // tp_sharded_experts: the paired experts layer packs ALL experts locally
+    // with the FFN intermediate dimension sharded across TP (Qwen3MoeExperts
+    // convention). The runner/dispatcher/expert map must then match that
+    // layout instead of the EP expert-sharded one.
     FusedMoE(infinilm::runtime::Runtime &, std::shared_ptr<config::ModelConfig>,
-             const engine::distributed::RankInfo &, const EPConfig &, size_t layer_id = 0);
+             const engine::distributed::RankInfo &, const EPConfig &, size_t layer_id = 0,
+             bool tp_sharded_experts = false);
 
     infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime,
                                       const infinilm::runtime::Tensor &hidden_states,

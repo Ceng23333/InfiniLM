@@ -23,6 +23,12 @@ struct EPConfig {
     size_t ep_rank = 0;
     size_t ep_size = 1;
     DeepEPMode deepep_mode = DeepEPMode::Auto;
+    // When true, every rank holds ALL global experts with the expert FFN
+    // intermediate dimension sharded across the TP group (the Qwen3MoeExperts
+    // packing convention). make_expert_placement then yields an identity
+    // all-local placement while ep_size/ep_rank still drive the combine
+    // communication, giving classic TP-sharded MoE with allreduce.
+    bool all_experts_local = false;
 };
 
 struct ExpertPlacement {
