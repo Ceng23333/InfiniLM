@@ -838,8 +838,6 @@ void apply_ir_model_override() {
         });
     infinilm::models::register_model_config(model_type,
                                             infinilm::models::ir_model::create_ir_model_config);
-    std::cerr << "[infinilm::ir_model] INFINILM_IR_MODEL_OVERRIDE: IrModel registered under model_type '"
-              << model_type << "' (overwrites the stock family for this process)" << std::endl;
 }
 
 } // namespace
@@ -847,10 +845,21 @@ void apply_ir_model_override() {
 namespace infinilm::models::ir_model {
 
 void register_ir_model_override() {
-    // Idempotent: the static-init registrar and the python import path both
-    // call this; the once_flag keeps the log line and registration single-shot.
-    static std::once_flag flag;
-    std::call_once(flag, apply_ir_model_override);
+    // Always re-register: the static-init registrar may have run before a
+    // stock family registrar that overwrote the override back, so the python
+    // import path (after all static inits) MUST re-apply it. Re-registering
+    // is the same insertion overwrite — harmless and idempotent. Only the
+    // log line is once-guarded to keep import output single-shot.
+    static std::once_flag log_flag;
+    std::call_once(log_flag, [] {
+        const char *override_type = std::getenv("INFINILM_IR_MODEL_OVERRIDE");
+        if (override_type != nullptr && override_type[0] != '\0'
+            && std::string(override_type) != "ir_model") {
+            std::cerr << "[infinilm::ir_model] INFINILM_IR_MODEL_OVERRIDE: IrModel registered under model_type '"
+                      << override_type << "' (overwrites the stock family for this process)" << std::endl;
+        }
+    });
+    apply_ir_model_override();
 }
 
 } // namespace infinilm::models::ir_model
