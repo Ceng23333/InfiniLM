@@ -192,6 +192,20 @@ using IrModel = infinilm::layers::causal_lm_templates::TextCausalLM<
  */
 std::shared_ptr<config::ModelConfig> create_ir_model_config(std::shared_ptr<config::ModelConfig> model_config);
 
+/**
+ * @brief Deterministically (re-)apply the INFINILM_IR_MODEL_OVERRIDE
+ *        registration.
+ *
+ * The static-init registrar in ir_model.cpp races with the stock family
+ * registrars across translation units (registration order is unspecified), so
+ * on fresh builds the stock family can overwrite the override back after it
+ * runs. This exported function performs the same env-driven registration and
+ * is idempotent (std::once_flag): the python import path calls it after all
+ * static initializers have run, guaranteeing the override wins regardless of
+ * cross-TU order. Safe (harmless) to call when the env var is unset.
+ */
+void register_ir_model_override();
+
 } // namespace infinilm::models::ir_model
 
 static_assert(std::is_constructible_v<infinilm::models::ir_model::IrModel,

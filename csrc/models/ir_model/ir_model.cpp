@@ -23,6 +23,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <mutex>
 #include "nlohmann/json.hpp"
 #include <set>
 #include <stdexcept>
@@ -813,35 +814,56 @@ INFINILM_REGISTER_EXPLICIT_CAUSAL_LM_MODEL(
     infinilm::models::ir_model::create_ir_model_config);
 
 // Override A/B (M17 §3.6): if INFINILM_IR_MODEL_OVERRIDE is set to a
-// model_type string at static-init time, IrModel is ADDITIONALLY registered
-// under that type. The registry maps are keyed by std::string and insertion
-// overwrites, so this replaces the stock family for the whole process —
-// explicit, env-gated, never a default. The ModelCreator lambda mirrors
-// CausalLmRegistrar's, restricted to IrModel's constructor arity.
-struct IrModelOverrideRegistrar {
-    explicit IrModelOverrideRegistrar(const char *env_name) {
-        const char *override_type = std::getenv(env_name);
-        if (override_type == nullptr || override_type[0] == '\0') {
-            return;
-        }
-        const std::string model_type(override_type);
-        if (model_type == "ir_model") {
-            return; // already registered above
-        }
-        infinilm::models::register_causal_lm_model(
-            model_type,
-            [](std::shared_ptr<infinilm::config::ModelConfig> config, infinilm::runtime::Runtime &runtime,
-               infinilm::engine::distributed::RankInfo rank, infinilm::backends::AttentionBackend backend,
-               infinilm::layers::moe::EPConfig ep, bool use_mla) {
-                (void)use_mla; // IrModel exposes only the without-MLA constructor.
-                return std::make_shared<IrModelT>(runtime, std::move(config), rank, backend, ep);
-            });
-        infinilm::models::register_model_config(model_type,
-                                                infinilm::models::ir_model::create_ir_model_config);
-        std::cerr << "[infinilm::ir_model] INFINILM_IR_MODEL_OVERRIDE: IrModel registered under model_type '"
-                  << model_type << "' (overwrites the stock family for this process)" << std::endl;
+// model_type string, IrModel is ADDITIONALLY registered under that type. The
+// registry maps are keyed by std::string and insertion overwrites, so this
+// replaces the stock family for the whole process — explicit, env-gated,
+// never a default. The ModelCreator lambda mirrors CausalLmRegistrar's,
+// restricted to IrModel's constructor arity.
+void apply_ir_model_override() {
+    const char *override_type = std::getenv("INFINILM_IR_MODEL_OVERRIDE");
+    if (override_type == nullptr || override_type[0] == '\0') {
+        return;
     }
+    const std::string model_type(override_type);
+    if (model_type == "ir_model") {
+        return; // already registered above
+    }
+    infinilm::models::register_causal_lm_model(
+        model_type,
+        [](std::shared_ptr<infinilm::config::ModelConfig> config, infinilm::runtime::Runtime &runtime,
+           infinilm::engine::distributed::RankInfo rank, infinilm::backends::AttentionBackend backend,
+           infinilm::layers::moe::EPConfig ep, bool use_mla) {
+            (void)use_mla; // IrModel exposes only the without-MLA constructor.
+            return std::make_shared<IrModelT>(runtime, std::move(config), rank, backend, ep);
+        });
+    infinilm::models::register_model_config(model_type,
+                                            infinilm::models::ir_model::create_ir_model_config);
+    std::cerr << "[infinilm::ir_model] INFINILM_IR_MODEL_OVERRIDE: IrModel registered under model_type '"
+              << model_type << "' (overwrites the stock family for this process)" << std::endl;
+}
+
+} // namespace
+
+namespace infinilm::models::ir_model {
+
+void register_ir_model_override() {
+    // Idempotent: the static-init registrar and the python import path both
+    // call this; the once_flag keeps the log line and registration single-shot.
+    static std::once_flag flag;
+    std::call_once(flag, apply_ir_model_override);
+}
+
+} // namespace infinilm::models::ir_model
+
+namespace {
+
+// Best-effort first attempt at static-init. Cross-TU registrar order vs. the
+// stock families is unspecified, so this alone is NOT sufficient — the python
+// import path calls register_ir_model_override() after all static inits to
+// make the override deterministic-by-construction.
+struct IrModelOverrideRegistrar {
+    IrModelOverrideRegistrar() { infinilm::models::ir_model::register_ir_model_override(); }
 };
-const IrModelOverrideRegistrar g_ir_model_override_registrar{"INFINILM_IR_MODEL_OVERRIDE"};
+const IrModelOverrideRegistrar g_ir_model_override_registrar;
 
 } // namespace

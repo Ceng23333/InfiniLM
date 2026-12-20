@@ -11,8 +11,19 @@ namespace infinilm::runtime {
 void bind_runtime(py::module_ &m);
 }
 
+// Exported by csrc/models/ir_model/ir_model.cpp. The python import path calls
+// it after all C++ static initializers have run so the INFINILM_IR_MODEL_OVERRIDE
+// registration deterministically wins over the stock family registrars
+// (cross-TU static-init order is unspecified).
+namespace infinilm::models::ir_model {
+void register_ir_model_override();
+}
+
 PYBIND11_MODULE(_infinilm, m) {
     m.doc() = "InfiniLM Python bindings";
+
+    m.def("register_ir_model_override", &infinilm::models::ir_model::register_ir_model_override,
+          "Re-apply the env-driven IrModel override registration (idempotent).");
 
     auto core = m.def_submodule("_core");
     infinilm::runtime::bind_runtime(core);
