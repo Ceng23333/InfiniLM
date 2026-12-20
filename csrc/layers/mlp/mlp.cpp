@@ -15,6 +15,11 @@ MLP::MLP(infinilm::runtime::Runtime &runtime, std::shared_ptr<config::ModelConfi
     (void)layer_idx;
     (void)attention_backend;
     (void)ep_config; // MLP does not consume EP resources.
+    init(runtime, std::move(model_config), rank_info);
+}
+
+void MLP::init(infinilm::runtime::Runtime &runtime, std::shared_ptr<config::ModelConfig> model_config,
+               const engine::distributed::RankInfo &rank_info) {
     runtime.assertOwnerThread();
     if (runtime.isGraphRecording()) {
         throw std::logic_error("MLP construction requires eager Runtime");

@@ -19,11 +19,14 @@
 #include "../../layers/linear/linear.hpp"
 #include "../../layers/mlp/mlp.hpp"
 #include "../../layers/moe/ep/ep_config.hpp"
+#include "../../layers/moe/fused_moe.hpp"
 #include "../../layers/normalization/rmsnorm.hpp"
 #include "../../layers/rotary_embedding/rotary_embedding.hpp"
 #include "../../weights/weights.hpp"
 #include "../models_registry.hpp"
+#include "../qwen3_moe/qwen3_moe_experts.hpp"
 #include "../qwen3_moe/qwen3_moe_sparse_moe_block.hpp"
+#include "../qwen3_moe/qwen3_moe_topk_router.hpp"
 
 #include <cstddef>
 #include <memory>
@@ -145,14 +148,32 @@ private:
  *                 Qwen3MoeExperts + FusedMoE; stacked per-expert params, IR-M2).
  * Anything else declines in the factory gate (PlanDecline).
  */
-// IR-M1 dense: PlanFFN IS layers::mlp::MLP (the ctor signatures match the
-// TextDecoderLayer contract exactly), so the weight tree is native-identical by
-// construction — no extra child level, same gate_proj/up_proj/down_proj names.
-// The MoE alternative (moe_softmax) is IR-M2 scope and is declined at the gate
-// until its 0.30 binding lands; PlanFFN will grow the dispatch there.
+// IR-M1 dense / IR-M2 MoE: PlanFFN subclasses layers::mlp::MLP via its
+// default-constructed base + init(...) path. Dense layers (ffn.kind =
+// "dense") call MLP::init directly, so the weight tree is native-identical by
+// construction — no extra child level, same gate_proj/up_proj/down_proj names
+// and loading_children. MoE layers (ffn.kind = "moe_softmax") bind the native
+// qwen3_moe children — gate (Qwen3MoeTopKRouter), experts (Qwen3MoeExperts),
+// fused_moe (layers::moe::FusedMoE) — under the SAME names the native
+// Qwen3MoeSparseMoeBlock uses, and forward() replicates its FusedMoE serving
+// path verbatim, so layers.N.mlp.{gate,experts,fused_moe}.* keys match the
+// native qwen3_moe family with no remapping.
 class PlanFFN : public infinilm::layers::mlp::MLP {
 public:
-    using infinilm::layers::mlp::MLP::MLP;
+    PlanFFN(infinilm::runtime::Runtime &runtime, std::shared_ptr<config::ModelConfig> model_config,
+            size_t layer_idx, const engine::distributed::RankInfo &rank_info,
+            backends::AttentionBackend attention_backend, const layers::moe::EPConfig &ep_config);
+
+    infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &runtime,
+                                      const infinilm::runtime::Tensor &hidden_states) const;
+
+    std::vector<std::shared_ptr<infinilm::weights::ModelWeights>> loading_children() const override;
+
+protected:
+    bool moe_{false};
+    std::shared_ptr<models::qwen3_moe::Qwen3MoeTopKRouter> gate_;
+    std::shared_ptr<models::qwen3_moe::Qwen3MoeExperts> experts_;
+    std::shared_ptr<infinilm::layers::moe::FusedMoE> fused_moe_;
 };
 
 using PlanDecoderLayer = infinilm::layers::causal_lm_templates::TextDecoderLayer<PlanAttention, PlanFFN>;

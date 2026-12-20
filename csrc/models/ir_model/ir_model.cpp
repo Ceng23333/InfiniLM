@@ -182,7 +182,6 @@ void validate_plan_or_decline(const nlohmann::json &plan, const std::string &pat
     if (layers_it == native.end() || !layers_it->is_object()) {
         plan_decline(why_prefix + ": per-layer native.layers map missing", native);
     }
-    bool has_moe = false;
     for (size_t i = 0; i < num_layers; ++i) {
         const auto layer_it = layers_it->find(std::to_string(i));
         if (layer_it == layers_it->end() || !layer_it->is_object()) {
@@ -200,9 +199,6 @@ void validate_plan_or_decline(const nlohmann::json &plan, const std::string &pat
             ffn_vocab.count((*ffn_it)["kind"].get<std::string>()) == 0) {
             plan_decline(why_prefix + ": layer " + std::to_string(i) + " ffn kind outside {dense, moe_softmax}", native);
         }
-        if ((*ffn_it)["kind"].get<std::string>() == "moe_softmax") {
-            has_moe = true;
-        }
     }
 
     // Every layer must be expressible by the templates this build instantiates:
@@ -219,16 +215,11 @@ void validate_plan_or_decline(const nlohmann::json &plan, const std::string &pat
         }
     }
 
-    // MoE layers need the qwen3_moe geometry in the merged config.
-    if (has_moe) {
-        // IR-M1 dense scope (contract §3.7): moe_softmax is in the plan
-        // vocabulary but its runtime path (the vllm-0.30 MoE binding) is IR-M2
-        // scope — decline fail-closed rather than build a plan the engine
-        // cannot execute on any device.
-        plan_decline(why_prefix + ": moe_softmax layers are not supported until IR-M2 (the vllm-0.30 MoE binding)", native);
-        // Checked AFTER the config merge in create_ir_model_config (keys may
-        // come from the plan's top-level config block).
-    }
+    // MoE layers need the qwen3_moe geometry in the merged config; that check
+    // (require_moe_config_keys) runs AFTER the config merge in
+    // create_ir_model_config (keys may come from the plan's top-level config
+    // block). IR-M2: moe_softmax layers construct the native qwen3_moe family
+    // through PlanFFN.
 }
 
 void require_moe_config_keys(const std::shared_ptr<config::ModelConfig> &model_config) {
@@ -610,6 +601,99 @@ PlanAttention::forward_split_fused_qk_rms_norm_(infinilm::runtime::Runtime &runt
     return {q_output, k_output, v};
 }
 #endif
+
+// ---------------------------------------------------------------------------
+// PlanFFN — per-layer FFN dispatch (IR-M1 dense / IR-M2 moe_softmax).
+// ---------------------------------------------------------------------------
+
+PlanFFN::PlanFFN(infinilm::runtime::Runtime &runtime, std::shared_ptr<config::ModelConfig> model_config,
+                 size_t layer_idx, const engine::distributed::RankInfo &rank_info, backends::AttentionBackend attention_backend,
+                 const layers::moe::EPConfig &ep_config) {
+    const nlohmann::json layer = layer_plan(model_config, layer_idx);
+    const auto &ffn = layer.at("ffn");
+    const std::string kind = ffn.value("kind", std::string());
+    if (kind == "dense") {
+        if (!ffn.value("fused_gate_up", true)) {
+            throw std::invalid_argument("infinilm::models::ir_model: PlanFFN declines dense ffn without fused_gate_up "
+                                        "(layers::mlp::MLP is fused-only)");
+        }
+        // Dense: identical to the native MLP construction — MLP::init binds
+        // gate_proj/up_proj (fused GateUpParallelLinear) + down_proj with the
+        // native names on this instance.
+        this->init(runtime, model_config, rank_info);
+        return;
+    }
+    if (kind != "moe_softmax") {
+        throw std::invalid_argument("infinilm::models::ir_model: PlanFFN declines ffn kind '" + kind +
+                                    "' (vocabulary: {dense, moe_softmax})");
+    }
+    // moe_softmax: bind the native qwen3_moe children under the SAME names the
+    // native Qwen3MoeSparseMoeBlock uses (gate / experts / fused_moe) so the
+    // weight tree is native-identical by construction.
+    models::validate_runtime_construction(model_config, runtime, rank_info);
+    try {
+        moe_ = true;
+        gate_ = this->bind_child("gate", std::make_shared<models::qwen3_moe::Qwen3MoeTopKRouter>(runtime, model_config, rank_info, ep_config));
+        experts_ = this->bind_child("experts", std::make_shared<models::qwen3_moe::Qwen3MoeExperts>(runtime, model_config, rank_info, ep_config));
+        fused_moe_ = this->bind_child("fused_moe", std::make_shared<layers::moe::FusedMoE>(runtime, model_config, rank_info, ep_config, layer_idx));
+        if (runtime.device().type() != infinilm::runtime::Device::Type::kCpu) {
+            runtime.syncStream();
+        }
+    } catch (...) {
+        if (runtime.device().type() != infinilm::runtime::Device::Type::kCpu) {
+            try {
+                runtime.syncStream();
+            } catch (...) { std::terminate(); }
+        }
+        throw;
+    }
+}
+
+infinilm::runtime::Tensor PlanFFN::forward(infinilm::runtime::Runtime &runtime,
+                                           const infinilm::runtime::Tensor &hidden_states) const {
+    if (!moe_) {
+        return MLP::forward(runtime, hidden_states);
+    }
+    // Verbatim Qwen3MoeSparseMoeBlock::forward — FusedMoE serving path.
+    gate_->validate_runtime(runtime, hidden_states); // Before any view/allocation/submit.
+    const auto weights = experts_->moe_weights(runtime);
+    ASSERT(hidden_states->ndim() == 3);
+    const auto shape = hidden_states->shape();
+    infinilm::runtime::Tensor flattened, routing_weights, selected_experts, borrowed, independent, result;
+    infinilm::layers::moe::TopKOutput topk;
+    try {
+        flattened = hidden_states->view({shape[0] * shape[1], shape[2]});
+        std::tie(routing_weights, selected_experts) = gate_->forward(runtime, flattened);
+        topk = {routing_weights, selected_experts, infinilm::runtime::Tensor()};
+        borrowed = fused_moe_->forward(runtime, flattened, topk, weights);
+        independent = infinilm::runtime::Tensor::empty(runtime, borrowed->shape(), borrowed->dtype());
+        independent->copy_from(runtime, borrowed);
+        result = independent->view({shape[0], shape[1], shape[2]});
+        runtime.syncStream();
+        return result;
+    } catch (...) {
+        if (runtime.isGraphRecording()) {
+            runtime.cancelGraphRecording();
+            if (runtime.isGraphRecording()) {
+                std::terminate();
+            }
+        }
+        try {
+            runtime.syncStream();
+        } catch (...) { std::terminate(); }
+        throw;
+    }
+}
+
+std::vector<std::shared_ptr<infinilm::weights::ModelWeights>> PlanFFN::loading_children() const {
+    if (moe_) {
+        // gate / experts / fused_moe are bound children; the default traversal
+        // covers them (mirrors Qwen3MoeSparseMoeBlock).
+        return ModelWeights::loading_children();
+    }
+    // Dense: MLP::loading_children (children + the prefix-less fused GateUp).
+    return MLP::loading_children();
+}
 
 // ---------------------------------------------------------------------------
 

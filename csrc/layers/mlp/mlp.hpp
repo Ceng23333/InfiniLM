@@ -31,6 +31,15 @@ public:
         size_t layer_idx, const engine::distributed::RankInfo &rank_info,
         backends::AttentionBackend attention_backend, const layers::moe::EPConfig &ep_config);
 
+    // IR-M2 (PlanFFN moe_softmax dispatch): default-constructed base that binds
+    // nothing; subclasses choose per-layer between init(...) (dense) and their
+    // own MoE children. Not for direct use.
+protected:
+    MLP() = default;
+    void init(infinilm::runtime::Runtime &runtime, std::shared_ptr<infinilm::config::ModelConfig> model_config,
+              const engine::distributed::RankInfo &rank_info);
+
+public:
     /**
      * @brief Forward pass: compute MLP output
      *
