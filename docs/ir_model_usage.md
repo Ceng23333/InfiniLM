@@ -12,6 +12,17 @@ mars GPU/CPU pod) on 2026-12-21; outputs are pasted from those runs.
 Milestone record: M17 (`MILESTONE-M17-IRMODEL-support-20261218.md`,
 IR-M0/IR-M1/IR-M2/IR-M3b).
 
+Contents: [1. What IrModel is](#1-what-irmodel-is) ·
+[2. Build a plan](#2-build-a-plan) ·
+[3. Serve via the production shape](#3-serve-via-the-production-shape-config-key) ·
+[4. A/B harness shape](#4-ab-harness-shape-override) ·
+[5. Knobs](#5-knobs) ·
+[6. Fail-closed decline contract](#6-fail-closed-decline-contract) ·
+[7. Not-implemented reporting contract](#7-not-implemented-reporting-contract-milestone-m17-§5b) ·
+[8. Parity / serving verification](#8-parity--serving-verification-recipes) ·
+[9. Programmatic plan check](#9-programmatic-plan-check) ·
+[Appendix: coming from vLLM](#appendix-coming-from-vllm)
+
 ## 1. What IrModel is
 
 - **The plan artifact IS the model definition.** `tools/build_plan.py` exports
@@ -30,15 +41,27 @@ IR-M0/IR-M1/IR-M2/IR-M3b).
 
 ## 2. Build a plan
 
+> **Where the builder lives.** `build_plan.py` is a milestone-workspace tool,
+> **not (yet) part of the infinilm repo**: `dec-m1/tools/build_plan.py` on the
+> Mac; on the serving pod it lives in the milestone worktree, e.g.
+> `/private/zenghua/worktrees-irmodel-m3-20261220/tools/build_plan.py`. It is
+> planned for upstreaming as the PR-2 deliverable together with
+> `python/infinilm/plan_ir.py` (which also does not exist yet — see §9). The
+> runtime (`infinilm.server.inference_server`, the IrModel family, the gate)
+> IS in the repo; only the builder and the loader library are still
+> workspace-local.
+
 The builder runs on the serving pod itself, CPU-only; torch and transformers
 are required only at build time (they are optional extras of the package, and
 transformers is pinned by the artifact's provenance — rebuild, never patch,
 when transformers changes).
 
 ```bash
-export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 CUDA_VISIBLE_DEVICES=""
-python tools/build_plan.py --model /private/zenghua/Qwen3-0.6B \
-    --phase decode --cache static --out /tmp/plans/Qwen3-0.6B.decode.static.plan.json
+# provenance: tool from the milestone worktree (not the repo), pod CPU-only
+/opt/conda/bin/python /private/zenghua/worktrees-irmodel-m3-20261220/tools/build_plan.py \
+    --model /private/zenghua/Qwen3-0.6B \
+    --phase decode --cache static \
+    --out /tmp/plans/Qwen3-0.6B.decode.static.plan.json
 ```
 
 Verified output (2026-12-21, Qwen3-0.6B, rebuilt into a scratch path):
@@ -243,24 +266,61 @@ with the identical message — the gate is unconditional (§5).
 ## 7. Not-implemented reporting contract (MILESTONE-M17 §5b)
 
 When a plan needs something the vendored-kernel stack lacks, the failure names
-the missing thing; there is never a silent fallback.
+the missing thing; there is never a silent fallback. Two gates, two moments:
 
-- **Quant-format gate** — engine init, **before any allocation**:
+- **Quant-format gate** — fires at **engine init, before any allocation**:
   `ValueError: W8A8 requires int-quantized config_groups`
-  (gate: `csrc/layers/quantization/compressed_tensors.hpp:12`).
-  Recorded 2026-12-21 (milestone probe, 2026-12-21):
-  `Qwen3-30B-A3B-Instruct-2507-int8` (expert-only W8A8, pack-quantized) on
-  mars GPU TP1 was rejected at init with exactly this error.
-- **Missing device op** — at the **first submit** of an op whose device
-  implementation does not exist:
+  (gate source: `csrc/layers/quantization/compressed_tensors.hpp:12`, cited
+  separately from the log — the captured traceback below stops at the Python
+  `infer_engine.py` frame because the C++ frame is not carried into the
+  captured output).
+- **Device-kernel gate** — fires at the **first submit of an op whose device
+  implementation does not exist** (not at init):
   `ValueError/RuntimeError: no active operator implementation supports these
   parameters (op: N6infini3ops…<OpName>E)` — the mangled op name identifies
   the kernel to vendor (this is how every IR-M1–M3 gap was found, named, and
   then vendored).
+
+**Recorded example, quoted verbatim** (probe of 2026-12-21, log
+`$W3/g2-30bint8-probe.log`, 14 lines total; the tail is the whole traceback):
+
+- Checkpoint: `/private/zenghua/Qwen3-30B-A3B-Instruct-2507-int8`
+  (30 GB, `Qwen3MoeForCausalLM`, 48 layers, 128 experts;
+  `quantization_config`: `quant_method: compressed-tensors`,
+  `format: pack-quantized`, `config_groups.group_0.targets =
+  ["re:.*mlp\\.experts.*"]`, expert weights int8 `channel`-strategy with
+  per-channel F32 `weight_scale` sidecars, dynamic int8 `token`-strategy
+  activations).
+- Command: `g2_bitwise.py --model /private/zenghua/Qwen3-30B-A3B-Instruct-2507-int8
+  --dtype bfloat16 --device mars --tp 1` (with the IrModel plan + override env).
+- Captured output (real traceback tail, ending at the gate's message):
+
+```text
+Traceback (most recent call last):
+  File "/private/zenghua/worktrees-irmodel-m3-20261220/g2_bitwise.py", line 101, in <module>
+    sys.exit(main())
+  File "/private/zenghua/worktrees-irmodel-m3-20261220/g2_bitwise.py", line 43, in main
+    llm = LLM(
+  File "/private/zenghua/worktrees-irmodel-m3-20261220/infinilm/python/infinilm/llm/llm.py", line 768, in __init__
+    self.engine = LLMEngine(config)
+  File "/private/zenghua/worktrees-irmodel-m3-20261220/infinilm/python/infinilm/llm/llm.py", line 156, in __init__
+    self.model_runner = ModelRunner(config)
+  File "/private/zenghua/worktrees-irmodel-m3-20261220/infinilm/python/infinilm/llm/model_runner/model_runner.py", line 93, in __init__
+    self.model_engine = InferEngine(
+  File "/private/zenghua/worktrees-irmodel-m3-20261220/infinilm/python/infinilm/infer_engine.py", line 296, in __init__
+    super().__init__(
+ValueError: W8A8 requires int-quantized config_groups
+```
+
+The rejection happens inside `InferEngine.__init__` — i.e. at init, before
+weights are loaded or anything is allocated. The throwing C++ frame lives in
+`csrc/layers/quantization/compressed_tensors.hpp:12` (source citation; not
+part of the captured output).
+
 - An architecture whose plan needs a kernel face the stack lacks (e.g. W8A8
-  grouped-MoE) therefore fails at init or first submit with the named gap —
-  the fix is vendoring the named kernel, not editing the plan to look
-  supported.
+  grouped-MoE) therefore fails at init or at the first submit of the missing
+  op with the named gap — the fix is vendoring the named kernel, not editing
+  the plan to look supported.
 
 ## 8. Parity / serving verification recipes
 
@@ -337,3 +397,108 @@ plan_sha256=47fd076145b78960e1458e9054915eb2254862618183941f7d0a61d18e87d2fa
 
 (any assertion failing means the artifact is not servable; the build-time
 `native_supported=True` of §2 must agree with this check before serving).
+
+## Appendix: coming from vLLM
+
+For users arriving from the vllm-mars 0.30 serving stack: IrModel serves the
+**same checkpoint directory, the same weights, the same OpenAI-compatible
+HTTP shape** — it replaces only the model family that executes the forward
+pass (and with it, vLLM's python-side model implementations and torch.compile
+pipeline). Nothing about your tokenizer, prompts, request bodies, or response
+format changes.
+
+### The vLLM launch of record (verified on the pod)
+
+The pod's serving image is `vllm 0.30.0` + `vllm_mars 0.30.0+g4d74c1…hpcc3.9.0.100.torch2.10.0`
+(plugin `mars → vllm_mars:register`, verified via pip metadata and the
+`vllm` CLI). Two environment variables are required on this pod before
+`vllm serve` will even start (both verified by experiment on 2026-12-21):
+
+- `LD_LIBRARY_PATH` must include `/opt/hpcc/ompi/lib` (torch import fails
+  with `OSError: libmpi.so.40: cannot open shared object file` otherwise);
+- `HPCC_PATH=/opt/hpcc` — torch's patched `cpp_extension._find_cuda_home`
+  dereferences it unguarded and crashes with
+  `TypeError: stat: path should be string, bytes, os.PathLike or integer,
+  not NoneType` otherwise.
+
+Verified launch of Qwen3-8B (`/private/zenghua/Qwen3-8B`):
+
+```bash
+export LD_LIBRARY_PATH=/opt/hpcc/ompi/lib:/opt/hpcc/lib:/opt/conda/lib:${LD_LIBRARY_PATH:-}
+export HPCC_PATH=/opt/hpcc
+vllm serve /private/zenghua/Qwen3-8B --port 8851 --max-model-len 2048
+```
+
+This ran to `Application startup complete` (init 27.32 s incl. 11.28 s
+compilation) and served:
+
+```bash
+curl -s -X POST http://127.0.0.1:8851/v1/completions \
+    -H "Content-Type: application/json" \
+    -d '{"model": "/private/zenghua/Qwen3-8B", "prompt": "The capital of France is", "max_tokens": 16, "temperature": 0}'
+# {"…system_fingerprint":"vllm-0.30.0-de24da58"…,
+#  "choices":[{"text":" Paris. The capital of Italy is Rome. The capital of Spain is Madrid.", …}]}
+```
+
+### The IrModel equivalent (same checkpoint, verified end-to-end)
+
+Same checkpoint directory — `/private/zenghua/Qwen3-8B`, byte-identical
+weights; only a plan and one config key are added (via a staged dir so the
+shared checkpoint stays pristine, §3). Verified on 2026-12-21, all steps:
+
+```bash
+# 1. build the plan (workspace tool, §2) — CPU, ~5 min for 8B
+/opt/conda/bin/python $W3/tools/build_plan.py --model /private/zenghua/Qwen3-8B \
+    --phase decode --cache static \
+    --out $W3/plans/Qwen3-8B.decode.static.plan.json
+# ## PLAN …/Qwen3-8B.decode.static.plan.json: nodes=3394 weights=400 inputs=94 graphs=1 export_s=321.7
+# ## ops: ['aten']
+# ## lowered: nodes=939 segments=74 native_supported=True kinds={'attention': ['gqa'], 'ffn': ['dense']}
+
+# 2. stage the model dir: symlinks to the checkpoint + plan + patched config
+#    (config.json["ir_model"] = absolute plan path — see §3)
+
+# 3. serve with the production entry
+python -m infinilm.server.inference_server \
+    --model /private/zenghua/worktrees-irmodel-m3-20261220/model-irmodel-8b-staged \
+    --device mars --tp 1 \
+    --enable-paged-attn --block-size 256 --num-blocks 512 --enable-graph \
+    --max-new-tokens 128 --ignore-eos --host 127.0.0.1 --port 8852
+```
+
+Verified startup lines (provenance — always confirm these, §4):
+
+```text
+[infinilm-ir-model] plan=/private/zenghua/worktrees-irmodel-m3-20261220/plans/Qwen3-8B.decode.static.plan.json sha=471bc4a1688896fdef37cc2ac87ce17e81813b709cfd908436319ee620337246 layers=36 kinds={"attention": ["gqa"], "ffn": ["dense"]}
+[infinilm::ir_model] plan=…/Qwen3-8B.decode.static.plan.json sha256=6cc1534282dc9fc715b8be96a70040aeef3df8b7d641a6b536f7edfd68dfeb92 content_sha256=471bc4a1688896fdef37cc2ac87ce17e81813b709cfd908436319ee620337246 num_layers=36 attention_kinds=[gqa,…] ffn_kinds=[dense,…] fused_qkv=1 qk_norm=1 fused_gate_up=1 unsupported=[]
+```
+
+`/health` → `{"status":"healthy"}`. Same greedy completion as the vLLM leg
+above (same checkpoint, same weights):
+
+```json
+{"id":"cmpl-c30fd19159594774b686260d82bc02ad","object":"text_completion","created":1797866763,"model":"model-irmodel-8b-staged","choices":[{"text":" Paris. The capital of Italy is Rome. The capital of Spain is Madrid.","index":0,"logprobs":null,"finish_reason":"length"}],"usage":{"prompt_tokens":5,"completion_tokens":16,"total_tokens":21}}
+```
+
+And the sanity-probe gate (§8) on this exact server: **requests=10 errors=0
+total_tokens=1280 expected_tokens=1280**.
+
+### Limitation: vLLM-only architectures are not buildable yet
+
+The current builder reads **transformers-format checkpoints** (HF
+`config.json` + safetensors, exported through transformers). Models whose
+architecture exists only in vLLM — e.g. `DeepseekV4ForCausalLM`, which *is*
+registered in this pod's vllm 0.30 (verified:
+`vllm.ModelRegistry.get_supported_archs()` contains it) but has no
+transformers implementation — **cannot be planned in this tree**. Building
+plans from vLLM-registered sources ("Source B") is IR-M4 scope; until then
+such checkpoints remain vLLM-only.
+
+### Teardown
+
+Both stacks are torn down the same way after an experiment (verified):
+
+```bash
+pkill -9 -f inference_server   # IrModel / stock infinilm entry
+pkill -9 -f "vllm serve"       # vllm-mars entry
+```
