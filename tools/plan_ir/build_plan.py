@@ -160,11 +160,22 @@ def build_vllm_plan(a):
         model = cls(vllm_config=vc, prefix="")
     model.to(torch.bfloat16).eval()   # construction dtype is fp32; the artifact dtype follows the checkpoint
 
+    # W3 kernel-boundary stubs (Source-B DSv4): the W0 failure boundary (mHC tilelang etc.)
+    # is replaced by fake-only torch.ops.vllm::* stubs (tools/plan_ir/vllm_stubs.py) so
+    # dynamo can trace through; the stubs appear as RAW_DECLINE ops and native_spec declines
+    # with the named mechanisms (attention:mla_sparse / skeleton:mhc / ffn:w8a8_grouped_moe).
+    stubs = []
+    if getattr(a, "stub_decline", False):
+        _s.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import vllm_stubs
+        vllm_stubs.apply_all(model)
+        stubs = vllm_stubs.STUB_OP_NAMES
+
     hidden = cfg["hidden_size"]
     hd = cfg.get("head_dim") or hidden // cfg["num_attention_heads"]
     q_w = cfg["num_attention_heads"] * hd
     kv_w = cfg["num_key_value_heads"] * hd
-    inter = cfg["intermediate_size"]
+    inter = cfg.get("intermediate_size")     # absent on MoE-only configs (DSv4 tiny)
     L = cfg["num_hidden_layers"]
     B, past = 1, 8
 
@@ -185,7 +196,7 @@ def build_vllm_plan(a):
     by_store = {}
     for k, v in sd.items():
         by_store.setdefault((v.data_ptr(), tuple(v.shape)), []).append(k)
-    attr_key, attr_node = {}, {}
+    attr_key, attr_node, decode_mismatches = {}, {}, []
     for n in graph.nodes:
         if n.op != "get_attr":
             continue
@@ -206,7 +217,9 @@ def build_vllm_plan(a):
         if key.endswith("lm_head.weight"):
             continue                   # tied to embed_tokens; the engine serves face.logits natively
         if decoded != key:
-            raise SystemExit(f"## decode mismatch {n.target}: {decoded} != {key}")
+            # the token heuristic is Qwen3-shaped; for other archs the data_ptr identity match
+            # above is authoritative — record the heuristic miss instead of failing the build
+            decode_mismatches.append({"attr": n.target, "decoded": decoded, "key": key})
         attr_key[n] = key
 
     def expand_fused(key):
@@ -344,12 +357,17 @@ def build_vllm_plan(a):
                        "vllm_capture": "torch._dynamo.export(run)(ids, pos); ModelRegistry construction "
                        "on CPU with CompilationMode.NONE, gloo world 1, set_current_vllm_config "
                        "(FINDINGS-W0-vllm-census-20261222 SS1/2/8)",
+                       "kernel_boundary_stubs": stubs,
                        "fused_weights_vllm": [k for k in (ph_key[n] for n in fused_split)],
                        "excluded_state_dict_buffers": excluded,
                        "note": "kv.{i}.{k,v}/cache_position are synthesized cache faces (vllm kv cache "
                                "flows through the ForwardContext, not the graph); attn._{q,k,v,prob}_scale "
                                "buffers map to engine defaults (zeros); lm_head is the engine face.logits "
-                               "(vllm graph returns hidden only)",
+                               "(vllm graph returns hidden only)"
+                               + ("; kernel-boundary stubs (tools/plan_ir/vllm_stubs.py) replace the "
+                                  "W0 mHC/MLA/grouped-MoE tilelang boundary with fake-only torch.ops.vllm::* "
+                                  "ops — native.unsupported is the graph-derived decline list" if stubs else ""),
+                       "decode_attr_mismatches": decode_mismatches,
                        "transformers": __import__("transformers").__version__,
                        "torch": torch.__version__, "phase": a.phase, "cache": a.cache, "bucket": B,
                        "past": past, "export_s": round(export_s, 2), "graphs": 1,
@@ -430,6 +448,9 @@ def main():
     ap.add_argument("--bucket", type=int, default=1, help="prefill chunk width (prefill) / ignored (decode)")
     ap.add_argument("--layers", type=int, default=0, help="override num_hidden_layers (0 = checkpoint value)")
     ap.add_argument("--dump", default=None, help="write a readable graph listing here")
+    ap.add_argument("--stub-decline", action="store_true",
+                    help="Source-B W3: capture behind kernel-boundary stubs (vllm_stubs.py); "
+                         "the artifact declines with the named mechanisms in native.unsupported")
     a = ap.parse_args()
 
     if a.source == "vllm":

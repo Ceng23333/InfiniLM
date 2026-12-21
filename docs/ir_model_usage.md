@@ -583,3 +583,92 @@ Both stacks are torn down the same way after an experiment (verified):
 pkill -9 -f inference_server   # IrModel / stock infinilm entry
 pkill -9 -f "vllm serve"       # vllm-mars entry
 ```
+
+## Source B (`--source vllm`): plans built from the vLLM-registered model
+
+As of this commit the builder has a second front-end: `--source vllm` builds
+the **vLLM-registered model class** (via `vllm.model_executor.models`
+`ModelRegistry`, no engine) instead of the transformers modeling file, and
+captures its decode graph with `torch._dynamo.export` (pre-dispatch FX, one
+graph, 0 breaks). The vLLM-only fused ops (`vllm_ir.rms_norm`,
+`vllm_ir.fused_add_rms_norm`, `vllm.unified_attention_with_output`,
+`vllm.unified_kv_cache_update`) lower 1:1 onto the existing native faces, so
+the SAME native vocabulary serves both sources. Recipe of record:
+`FINDINGS-W0-vllm-census-20261222.md` / `FINDINGS-W1W2-vllm-source-20261222.md`
+(pod tj-112, 2026-12-22).
+
+```bash
+# pod env recipe (required before the builder import)
+export LD_LIBRARY_PATH="/opt/hpcc/ompi/lib:/opt/hpcc/lib:/opt/conda/lib:${LD_LIBRARY_PATH:-}"
+export HPCC_PATH=/opt/hpcc MASTER_ADDR=127.0.0.1 MASTER_PORT=295xx RANK=0 WORLD_SIZE=1
+
+# Qwen3-8B Source-B plan (verified 2026-12-22; GPU-TP1 gate below used this artifact)
+/opt/conda/bin/python $W3/infinilm/tools/plan_ir/build_plan.py --source vllm \
+    --model /private/zenghua/Qwen3-8B --phase decode --cache static \
+    --out $W3/plans/Qwen3-8B.vllm-source.plan.json
+# ## PLAN …: nodes=2701 weights=398 inputs=75 export_s=… graphs=1
+# ## lowered: nodes=975 segments=74 native_supported=True kinds={'attention': ['gqa'], 'ffn': ['dense']}
+```
+
+**Cross-source gate (verified).** Serving that plan on the same checkpoint via
+the §3 config key (`infinilm.plan_ir` gate = the §9 stdlib sequence, CHECK OK)
+and running the §8 G2 harness on **mars GPU TP1, bfloat16**:
+
+```text
+## G2 LEG {"leg": "ir", "plan": "…/Qwen3-8B.vllm-source.plan.json", "device": "mars",
+   "sha256": "410135c410b14f97a98122457f8f367cb202a76dd5cecc7c0ec2f806d66f6921", …}
+```
+
+`410135c4…` is bitwise-identical to the IR-M1 native GPU TP1 reference — the
+Source-B plan serves the same logits as the native family and as Source A.
+The Source-A/Source-B lowered-op diff is minimal: **every kind identical, only
+`view` 252 vs 216 (+36 = +1/layer)** — vLLM reshapes q/k back to flat
+`[seq, width]` after q_norm/k_norm (RoPE works on `[tokens, -1, 128]`) while HF
+keeps the 4D head layout with transposes; one extra view per layer survives,
+all folded into the same faces. `face.rope_table` lands in `segA_L0` instead
+of the head segment (vLLM computes the table from a CSE-shared `cos_sin_cache`
+inside the layer body) — stateless, semantically identical.
+
+### DSv4 decline record (kernel-boundary stubs, verified 2026-12-22)
+
+`DeepseekV4ForCausalLM` (vLLM-only architecture) **cannot be served** by the
+native vocabulary — and since W3 the plan builder *proves it from a real vLLM
+graph*, not just the sibling record. W0 showed direct capture fails at the mHC
+tilelang boundary (three documented failure modes), so the capture runs behind
+**kernel-boundary stubs**: `--stub-decline` replaces the exact callables the
+model calls (`mhc_pre_broadcast/pre/fused_post_pre/post_tilelang`,
+`hc_head_fused_kernel_tilelang`, the sparse-MLA attention forward, and the
+w8a8 grouped-MoE FFN forward — every DSv4 FFN, including the "dense"
+1-expert layer, runs the same fused-MoE kernel family) with fake-only
+`torch.ops.vllm::*` custom ops (`tools/plan_ir/vllm_stubs.py`); dynamo traces
+through them, the stubs land in the plan as recorded raw ops
+(`provenance.kernel_boundary_stubs`), and `native_spec` declines with the
+named mechanisms.
+
+```bash
+# tiny 2-layer random-init DSv4 (flat config with the W0 workaround attrs baked in)
+/opt/conda/bin/python $W3/infinilm/tools/plan_ir/build_plan.py --source vllm --stub-decline \
+    --model $W3/scratch-vllm-census/tiny-dsv4-2L-flat --phase decode --cache static \
+    --out $W3/plans/DSv4.vllm-source.plan.json
+# ## NATIVE SPEC UNSUPPORTED: ['attention:mla_sparse', 'ffn:w8a8_grouped_moe', 'skeleton:mhc'] []
+# ## PLAN …: nodes=27 weights=21 inputs=7 graphs=1  lowered nodes=12 native_supported=False
+#    kinds={'attention': ['mla_sparse'], 'ffn': ['w8a8_grouped_moe'], 'skeleton': ['mhc']}
+
+# §9 stdlib sequence on the declined plan (all steps pass; the DECLINE is the expected verdict)
+# native_spec: supported=False
+#   unsupported: ['attention:mla_sparse', 'ffn:w8a8_grouped_moe', 'skeleton:mhc']
+#   missing_config: []   layer_kinds: {attention: [mla_sparse], ffn: [w8a8_grouped_moe], skeleton: [mhc]}
+
+# and the factory-level gate, pre-allocation (§6 contract), env per §8 IR leg:
+# ValueError: infinilm::models::ir_model: PlanDecline — plan '…/DSv4.vllm-source.plan.json':
+#   native.supported != true [unsupported: ["attention:mla_sparse","ffn:w8a8_grouped_moe","skeleton:mhc"]]
+```
+
+`unsupported = ["attention:mla_sparse", "skeleton:mhc",
+"ffn:w8a8_grouped_moe"]` is the graph-derived kernel list IR-M4's kernel work
+targets. Caveats of record: the artifact is captured from the tiny 2-layer
+random-init config (stubs make full-config capture the same boundary question,
+not a bigger one); the `kv.{i}.{k,v}` cache faces stay the synthesized GQA-shape
+placeholders (a real DSv4 cache face is part of the IR-M4 kernel work);
+`lm_head` is the engine `face.logits` as for every Source-B plan; the plan is
+DECLINED by design and is never served.

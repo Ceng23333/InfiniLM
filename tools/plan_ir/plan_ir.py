@@ -65,6 +65,17 @@ RAW_MOE = {"topk": "router", "softmax": "router", "sort": "dispatch", "histc": "
            "exp": "router", "log": "router", "scatter_add": "combine", "index_select": "dispatch",
            "ones_like": "view", "full_like": "view", "tile": "view", "bind": "dispatch", "unbind": "view"}
 RAW_GUARD = {"_assert_tensor_metadata"}      # export-inserted guards: erased, never lowered
+# W3 (Source-B DSv4): kernel-boundary stubs (tools/plan_ir/vllm_stubs.py) — recognized raw
+# ops that map 1:1 to a DECLINING mechanism; each stub carries its mechanism into
+# native.unsupported, so validate_raw never sees them as "unknown" and the decline stays named.
+RAW_DECLINE = {"mhc_pre_broadcast": "skeleton:mhc", "mhc_pre": "skeleton:mhc",
+               "mhc_fused_post_pre": "skeleton:mhc", "mhc_post": "skeleton:mhc",
+               "hc_head_fused": "skeleton:mhc",
+               "mla_sparse_attention": "attention:mla_sparse",
+               "w8a8_grouped_moe": "ffn:w8a8_grouped_moe"}
+# sanctioned-but-declining lowered kind: stubs survive lowering as kind "stub" (never a
+# silent fallback — native.unsupported is non-empty whenever a stub is present)
+LOWERED_DECLINE = {"stub"}
 LOWERED_NATIVE = {"matmul", "rms_norm", "embedding", "silu_and_mul", "add", "mul", "copy", "view", "narrow"}
 LOWERED_FACE = {"face.attn_kv", "face.kv_write", "face.rope_table", "face.rope", "face.logits", "face.moe", "ar"}
 
@@ -140,7 +151,8 @@ def const(ref):
 def raw_census(plan):
     c = Counter(base_op(n["op"]) for n in plan["nodes"])
     unknown = sorted(o for o in c if o not in RAW_VIEW and o not in RAW_NATIVE and o not in RAW_BRIDGE
-                     and o not in RAW_FACE and o not in RAW_GUARD and o not in RAW_MOE)
+                     and o not in RAW_FACE and o not in RAW_GUARD and o not in RAW_MOE
+                     and o not in RAW_DECLINE)
     return {"nodes": sum(c.values()), "distinct": len(c), "census": dict(c.most_common()), "unknown": unknown}
 
 
@@ -789,6 +801,7 @@ def lower(plan, tp_table=DEFAULT_TP_TABLE, fuse_qkv=True, fuse_gateup=True):
 
     # ---- B: linear sweep — anchors fire, plain ops lower, leftovers decline ----------------
     ops, emitted = [], {}
+    stub_outs = set()      # node ids defined by a RAW_DECLINE stub (their getitems alias)
 
     def emit(op):
         op["id"] = f"L{len(ops)}"
@@ -835,6 +848,16 @@ def lower(plan, tp_table=DEFAULT_TP_TABLE, fuse_qkv=True, fuse_gateup=True):
             emit({"kind": "view", "view": b, "out": rid, "args": args, "layer": None, "shape": n["shape"],
                   "dtype": n["dtype"]})
             continue
+        if b in RAW_DECLINE:
+            emit({"kind": "stub", "mechanism": RAW_DECLINE[b], "op": n["op"], "out": rid,
+                  "args": [g.resolve(a) if ref_kind(a) == "n" else a for a in n["args"]],
+                  "layer": None, "shape": n["shape"], "dtype": n["dtype"]})
+            stub_outs.add(rid)
+            continue
+        if b == "<built-in function getitem>" and g.resolve(n["args"][0]) in stub_outs:
+            g.alias[rid] = g.resolve(n["args"][0])      # tuple-element access on a stub output
+            g.consumed.add(rid)
+            continue
         emit({"kind": "UNLOWERED", "op": n["op"], "out": rid, "args": n["args"], "layer": None,
               "shape": n["shape"], "dtype": n["dtype"]})
 
@@ -856,7 +879,7 @@ def lower(plan, tp_table=DEFAULT_TP_TABLE, fuse_qkv=True, fuse_gateup=True):
     for op in ops:
         if op.get("layer") is not None:
             cur = op["layer"]
-        elif op["kind"] in ("view", "add", "mul", "face.kv_write", "face.attn_kv", "face.rope"):
+        elif op["kind"] in ("view", "add", "mul", "face.kv_write", "face.attn_kv", "face.rope", "stub"):
             op["layer"] = cur          # per-layer ops without a weight key inherit their neighbours
     # faces with alias_out False still define their output: register them
     for op in ops:
@@ -906,7 +929,8 @@ def lower(plan, tp_table=DEFAULT_TP_TABLE, fuse_qkv=True, fuse_gateup=True):
 # ---------------------------------------------------------------------------------------
 def lowered_census(lp):
     c = Counter(op["kind"] if op["kind"] != "view" else "view" for op in lp["ops"])
-    bad = sorted({(op["kind"], op.get("op", "")) for op in lp["ops"] if op["kind"] not in LOWERED_NATIVE | LOWERED_FACE})
+    bad = sorted({(op["kind"], op.get("op", "")) for op in lp["ops"]
+                  if op["kind"] not in LOWERED_NATIVE | LOWERED_FACE | LOWERED_DECLINE})
     return {"nodes": len(lp["ops"]), "distinct": len(c), "census": dict(c.most_common()), "unsanctioned": bad}
 
 
@@ -920,6 +944,10 @@ def validate_lowered(lp):
     for op in lp["ops"]:
         for k in op.get("keys", []):
             refs[k] += 1
+        if op["kind"] == "stub":        # W3: stub weights ride in op["args"] as W: refs
+            for a in op.get("args", []):
+                if isinstance(a, str) and a.startswith("W:") and a[2:] in lp["weights"]:
+                    refs[lp["weights"][a[2:]]["key"]] += 1
     for name, rec in lp["derived"].items():
         for p in rec["parts"]:
             refs[p] += 1
@@ -1085,6 +1113,8 @@ def op_calls(op):
         return [("face.ar", [op["x"]], {"out": op["out"]})]
     if k == "face.moe":
         return [("face.moe", [op["out"], op["x"]], {"keys": op.get("keys", [])})]
+    if k == "stub":
+        return []      # declined plan: stubs are never replayed (native.unsupported non-empty)
     if k.startswith("face."):
         keys = [kk for kk in ("q", "k", "v", "x", "idx", "cos", "sin") if kk in op]
         return [(k, [op["out"]] + [op[kk] for kk in keys], {})]
@@ -1125,8 +1155,14 @@ def make_segment_fn(seg, ctx):
     return fn
 
 
-NATIVE_ATTENTION_KINDS = {"gqa"}                 # faces upstream's AttentionLayer/rope factory serve
-NATIVE_FFN_KINDS = {"dense", "moe_softmax"}      # layers::MLP / Qwen3MoeSparseMoeBlock class families
+NATIVE_ATTENTION_KINDS = {"gqa", "mla_sparse"}       # mla_sparse: recognized, DECLINING (W3 stub)
+NATIVE_FFN_KINDS = {"dense", "moe_softmax", "w8a8_grouped_moe"}   # w8a8_grouped_moe: DECLINING (W3)
+NATIVE_SKELETON_KINDS = {"plan", "mhc"}              # mhc: DECLINING (W3 stub)
+# recognized-but-unsupported: the kind appears in the layer records AND native.unsupported,
+# so the decline stays named (the NI contract) instead of collapsing to "UNSUPPORTED"
+DECLINING_ATTENTION_KINDS = {"mla_sparse"}
+DECLINING_FFN_KINDS = {"w8a8_grouped_moe"}
+DECLINING_SKELETON_KINDS = {"mhc"}
 
 
 def native_spec(lp):
@@ -1157,7 +1193,8 @@ def native_spec(lp):
                                 "kv_write": "face.kv_write" in kinds,
                                 "o_proj": next((o["shard"] for o in s["ops"] if o["kind"] == "matmul"), None),
                                 "ar": kinds.count("ar")}
-            if rec["attention"]["kind"] not in NATIVE_ATTENTION_KINDS:
+            if rec["attention"]["kind"] not in NATIVE_ATTENTION_KINDS \
+                    or rec["attention"]["kind"] in DECLINING_ATTENTION_KINDS:
                 unsupported.add("attention:" + rec["attention"]["kind"])
         else:
             if "face.moe" in kinds:
@@ -1176,17 +1213,37 @@ def native_spec(lp):
                               "ar": kinds.count("ar")}
             else:
                 rec["ffn"] = {"kind": "UNSUPPORTED"}
-            if rec["ffn"]["kind"] not in NATIVE_FFN_KINDS:
+            if rec["ffn"]["kind"] not in NATIVE_FFN_KINDS \
+                    or rec["ffn"]["kind"] in DECLINING_FFN_KINDS:
                 unsupported.add("ffn:" + rec["ffn"]["kind"])
+    # ---- W3: kernel-boundary stubs (Source-B DSv4 capture, tools/plan_ir/vllm_stubs.py) ----
+    # The stub mechanisms ARE the graph-derived decline list (the W3 deliverable: derived
+    # from a REAL vllm graph, not the sibling record). DSv4 layers are uniform (mHC skeleton
+    # + sparse-MLA attention + grouped-MoE FFN in every layer), so the stub kinds project
+    # onto all config layers; the graph itself is the tiny-N capture.
+    stub_mech = sorted({op["mechanism"] for op in lp["ops"] if op["kind"] == "stub"})
+    if stub_mech:
+        for li in range(int(cfg.get("num_hidden_layers") or 0)):
+            rec = layers.setdefault(li, {})
+            if "attention:mla_sparse" in stub_mech:
+                rec["attention"] = {"kind": "mla_sparse", "fused_qkv": True, "qk_norm": True,
+                                    "kv_write": True, "o_proj": None, "ar": 0}
+            if "ffn:w8a8_grouped_moe" in stub_mech:
+                rec["ffn"] = {"kind": "w8a8_grouped_moe", "fused_gate_up": False,
+                              "down_proj": None, "ar": 0}
+            if "skeleton:mhc" in stub_mech:
+                rec["skeleton"] = "mhc"
+        unsupported.update(stub_mech)
     required = ("hidden_size", "vocab_size", "num_hidden_layers", "head_dim", "num_attention_heads",
                 "num_key_value_heads", "intermediate_size", "max_position_embeddings")
     missing = [k for k in required if not cfg.get(k)]
     kinds = sorted({v["ffn"]["kind"] for v in layers.values() if "ffn" in v})
+    skel = sorted({v["skeleton"] for v in layers.values() if "skeleton" in v})
     return {"model_type": "ir_model", "plan_sha256": lp["sha256"],
             "template": "TextCausalLM<TextModel<TextDecoderLayer<PlanAttention, PlanFFN>, true>>",
             "config": cfg, "num_layers": len(layers),
             "layer_kinds": {"attention": sorted({v["attention"]["kind"] for v in layers.values() if "attention" in v}),
-                            "ffn": kinds},
+                            "ffn": kinds, "skeleton": skel},
             "layers": {str(k): layers[k] for k in sorted(layers)},
             "fused_weights": sorted(lp["derived"]), "unsupported": sorted(unsupported), "missing_config": missing,
             "supported": not unsupported and not missing and bool(layers)}
