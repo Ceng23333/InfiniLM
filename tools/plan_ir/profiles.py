@@ -17,6 +17,7 @@ Sources (2026-12-22):
 from __future__ import annotations
 
 import copy
+import json
 from typing import Any, Dict, List, Optional
 
 PROFILES_SCHEMA = "infinilm-lowering-profiles-1"
@@ -277,3 +278,105 @@ __all__ = [
     "get_profile", "enabled_fusions", "coverage_gaps", "inventory",
     "check_inventory",
 ]
+
+# ---------------------------------------------------------------------------
+# CLI (M17-IR-M5 W3): `python3 tools/plan_ir/profiles.py preflight <plan.json>
+# <device>` — one-shot missing-kernel inventory at plan-load time, torch-free.
+# ---------------------------------------------------------------------------
+
+def _covered_kinds(device: str) -> List[str]:
+    """Lowered kinds the device can accept — the same derivation the C++ gate's
+    generated op_coverage_<device>.h ships (see gen_op_coverage.py). A
+    kernel_variants kind with NO vendored alternative is omitted (the gate then
+    declines plans using it — the preflight may only add declines)."""
+    kinds = {"view", "narrow", "ar",                        # structural
+             "face.attn_kv", "face.kv_write", "face.rope",  # engine faces
+             "face.rope_table", "face.logits", "face.moe",
+             "gqa", "dense", "moe_softmax"}                 # native layer kinds
+    for kind, native in PROFILE[device]["kernel_variants"].items():
+        alts = [a.strip() for tok in native.split("|") for a in tok.split("+")]
+        if any(check_inventory(a, device) for a in alts):
+            kinds.add(kind)
+    for f in PROFILE[device]["fusions"].values():
+        if f.get("enabled") and (f["emit"].startswith("face.")
+                                 or check_inventory(f["emit"], device)):
+            kinds.add(f["emit"])
+    return sorted(kinds)
+
+
+def _cli_preflight(plan_path: str, device: str) -> int:
+    import hashlib
+    import os
+    import sys
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import plan_ir
+
+    raw = open(plan_path, "rb").read()
+    loaded = json.loads(raw)
+    loaded["_sha256"] = (loaded.get("provenance", {}).get("plan_sha256")
+                         or hashlib.sha256(raw).hexdigest())
+    plan_ir.validate_raw(loaded)
+    known = device in PROFILE
+    if known:
+        lp = plan_ir.lower(json.loads(json.dumps(loaded)), device_profile=device)
+        prof = None
+        cover_faces = True
+    else:
+        # Synthetic device: nothing vendored, no engine faces yet — full-gap
+        # listing (the first inventory a new-device port wants).
+        lp = plan_ir.lower(json.loads(json.dumps(loaded)))
+        prof = {"device": device, "fusions": {}, "kernel_variants": {}}
+        cover_faces = False
+    pre = plan_ir.coverage_preflight(lp, device, profile=prof,
+                                     cover_engine_faces=cover_faces)
+    ops = _profile_for_cli(device) if known else None
+    print(f"## PREFLIGHT device={device} plan={os.path.basename(plan_path)} "
+          f"known_profile={str(known).lower()} covered={len(pre['covered'])} "
+          f"kinds gaps={len(pre['gaps'])} fusions_disabled={len(pre['fusions_disabled'])}")
+    for c in pre["covered"]:
+        print(f"## COVERED kind={c['kind']} native={c['native']} count={c['count']}")
+    for g in pre["gaps"]:
+        print(f"## GAP kind={g['kind']} native={g.get('native')} count={g['count']} "
+              f"reason={g['reason']}")
+    for d in pre["fusions_disabled"]:
+        print(f"## FUSION_DISABLED pattern={d['pattern']} native={d['native']} "
+              f"reason={d['reason']}")
+    if ops is not None:
+        print(f"## INVENTORY device={device} ops={len(ops)}")
+    missing = [g["kind"] for g in pre["gaps"]]
+    print(f"## RESULT {'PASS' if not missing else 'GAPS'}"
+          + ("" if not missing else f" missing=[{', '.join(missing)}]"))
+    return 0 if not missing else 1
+
+
+def _profile_for_cli(device: str) -> List[str]:
+    return inventory(device)
+
+
+def main(argv=None) -> int:
+    import argparse
+    ap = argparse.ArgumentParser(
+        prog="profiles.py",
+        description="M17-IR-M5 device lowering profiles (torch-free).")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p_pre = sub.add_parser(
+        "preflight",
+        help="one-shot missing-kernel inventory: plan x device")
+    p_pre.add_argument("plan", help="plan JSON path")
+    p_pre.add_argument("device", help='profiled device ("cpu"|"mars") or any '
+                                      'name for a synthetic empty profile')
+    p_pre.add_argument("--covered-kinds", action="store_true",
+                       help="print the covered-kind set the C++ gate table "
+                            "ships for this device and exit")
+    args = ap.parse_args(argv)
+    if args.cmd == "preflight":
+        if args.covered_kinds:
+            print("## COVERED_KINDS device=%s [%s]"
+                  % (args.device, ", ".join(_covered_kinds(args.device))))
+            return 0
+        return _cli_preflight(args.plan, args.device)
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

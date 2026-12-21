@@ -981,20 +981,34 @@ def _apply_profile(ops, device_profile):
             "enabled_fusions": _profiles.enabled_fusions(device_profile)}
 
 
-def coverage_preflight(lp, device):
+def coverage_preflight(lp, device, profile=None, cover_engine_faces=True):
     """M17-IR-M5 preflight: one-shot inventory of plan-native ops × device kernels (torch-free).
 
     Maps every lowered op kind to the device's native op via the profile's kernel_variants
     and checks each against the vendored inventory (profiles.check_inventory). Returns
-    {covered, gaps, fusions_disabled} — a gap is named, never silent (the ni contract)."""
-    prof = _profiles.get_profile(device)
+    {covered, gaps, fusions_disabled} — a gap is named, never silent (the ni contract).
+
+    W3 additions: ``profile`` overrides the built-in table (a synthetic device —
+    e.g. an empty newdevice profile for the full-gap listing); ``cover_engine_faces``
+    (default True keeps the historical behavior) lets a brand-new device report even
+    the view/narrow/ar/face.* kinds as gaps — a device that ships no engine faces yet
+    has NOTHING covered, which is exactly the full-gap inventory a port wants first."""
+    prof = profile if profile is not None else _profiles.get_profile(device)
     variants = prof["kernel_variants"]
     kinds = Counter(op["kind"] for op in lp["ops"])
     covered, gaps = [], []
     for kind, n in sorted(kinds.items()):
         native = variants.get(kind)
         if native is None:
-            if kind in ("view", "narrow", "ar", "stub") or kind.startswith("face."):
+            if kind == "stub":
+                # RAW_DECLINE stub: an unsupported region by construction —
+                # never "covered", on any device (matches the generated gate
+                # table, which omits it too).
+                gaps.append({"kind": kind, "native": None, "count": n,
+                             "reason": "raw-decline stub (named in native.unsupported) — no device kernel"})
+                continue
+            if cover_engine_faces and (kind in ("view", "narrow", "ar")
+                                       or kind.startswith("face.")):
                 native = kind + " (engine face / view — not a device kernel)"
                 covered.append({"kind": kind, "native": native, "count": n})
             else:

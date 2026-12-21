@@ -530,6 +530,93 @@ Boundary: portability means runtime portability, not unlimited kernel coverage.
 A device lacking kernels for a plan op fails via the not-implemented contract
 (§7 — named op at first submit), never a silent degradation.
 
+## Device profiles (M17-IR-M5)
+
+**Resolution finding (what the profile is NOT):** on mars the runtime already
+fuses unconditionally — `rmsnorm.cpp` submits `infini::ops::FusedAddRmsNorm`
+whenever the device is mars, and `INFINI_OPS_TRACE_CALLS` shows
+`FusedAddRmsNorm` ×72 on both serving legs of the Qwen3-8B G2 run. There is
+therefore no runtime switch to flip: the mars profile is the **derivation
+record** of that mapping (which 72 add+rms_norm pairs collapse, why the profile
+targets `FusedAddRmsNorm` and not the deprecated `AddRmsNorm`, which fusions
+stay disabled) plus a **coverage preflight**. The default lowering stays
+byte-identical; the device view is a sidecar, never a fork of the artifact.
+
+### Sidecar + CLI (torch-free)
+
+```bash
+python3 tools/plan_ir/profiles.py preflight <plan.json> <device>
+```
+
+Real output (pod tj-112, Qwen3-8B plan × mars, 2026-12-22) — 12 lowered kinds
+covered, the two vendored-only qk fusions named as gaps:
+
+```
+## PREFLIGHT device=mars plan=Qwen3-8B.decode.static.plan.json known_profile=true covered=12 kinds gaps=0 fusions_disabled=2
+## COVERED kind=add native=add count=72
+## COVERED kind=face.attn_kv native=paged_attention_infinilm count=36
+## COVERED kind=matmul native=gemm count=144
+## COVERED kind=rms_norm native=rms_norm count=145
+## COVERED kind=silu_and_mul native=silu_and_mul count=36
+## COVERED kind=view native=view (engine face / view — not a device kernel) count=216
+## FUSION_DISABLED pattern=qk_norm native=fused_qk_norm reason=vendored-only: no infini::ops submit site in csrc
+## FUSION_DISABLED pattern=qk_rms_norm native=fused_qk_rms_norm reason=vendored-only: no infini::ops submit site in csrc
+## INVENTORY device=mars ops=61
+## RESULT PASS
+```
+
+An unknown device name builds a synthetic empty profile — the full-gap listing
+a new-device port wants first (exit 1):
+
+```
+## PREFLIGHT device=newdevice ... covered=0 kinds gaps=12 ...
+## GAP kind=add native=None count=72 reason=no kernel_variants entry in the newdevice profile
+...
+## RESULT GAPS missing=[add, ar, embedding, face.attn_kv, face.kv_write, face.rope, face.rope_table, matmul, narrow, rms_norm, silu_and_mul, view]
+```
+
+`profile_smoke.py <plan.json> mars` additionally asserts the default lowering is
+untouched by the profile pass and emits
+`<plan>.profile.<device>.json`-shaped variant data (`fused_pairs`, the 72
+add+rms_norm pairs on the 8B plan).
+
+### Gate preflight (C++)
+
+`create_ir_model_config` (after the §5b plan checks, before any allocation)
+consults a **static per-device covered-op table** — generated, data-only:
+`tools/plan_ir/gen_op_coverage.py` emits `csrc/models/ir_model/op_coverage_mars.h`
+from the same profiles.py data (mars ships first; tables exist only for
+profiled devices). It is **opt-in per device**: `INFINILM_IR_MODEL_DEVICE=mars`
+turns it on; unset — or a device with no generated table — leaves §5b behavior
+untouched. Kinds are read from the plan's lowered census plus the native layer
+kinds; anything outside the covered set declines **once with the complete
+missing list**. The preflight may only ADD declines — it can never permit a
+kind the vocabulary declined.
+
+Real one-shot decline (census of a test plan extended with three declining
+kinds — the m3-g4 flow; the pinned sha excludes the `lowered` block, so the
+gate reaches the preflight):
+
+```
+ValueError: infinilm::models::ir_model: PlanDecline — plan '…/m5-w3-census-extended.json': device 'mars' coverage: missing [mhc, mla_sparse, w8a8_grouped_moe]
+```
+
+Ordering note: the DSv4 Source-B plan already declines one-shot at §5b
+(`native.supported != true [unsupported: ["attention:mla_sparse","ffn:w8a8_grouped_moe","skeleton:mhc"]]`)
+before the coverage preflight runs; the preflight adds its decline for plans
+whose §5b block is clean but whose *lowered kinds* the device cannot cover.
+Verified unchanged behavior: the same census-extended plan constructs with
+`INFINILM_IR_MODEL_DEVICE=newdevice` (no table) and with the variable unset.
+
+### Surfaced adaptation item (the next named win)
+
+Both qk fusions are **vendored-only**: the kernels exist in the vendored tree
+(`fused_qk_norm` — single qkv buffer + per-head weights; `fused_qk_rms_norm` —
+separate q/kv buffers, the natural GQA fit) but csrc has **no
+`infini::ops` submit site** for either. Wiring one needs a runtime submit site
+plus the buffer-layout contract; the profile keeps them disabled and the
+preflight keeps the gap named instead of silent.
+
 ## Appendix: coming from vLLM
 
 For users arriving from the vllm-mars 0.30 serving stack: IrModel serves the

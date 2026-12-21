@@ -1,4 +1,5 @@
 #include "ir_model.hpp"
+#include "op_coverage_mars.h" // GENERATED device covered-op tables (M17-IR-M5 W3)
 #include "plan_sha.hpp"
 
 #include "../../execution/submit.hpp"
@@ -739,6 +740,64 @@ std::shared_ptr<config::ModelConfig> create_ir_model_config(std::shared_ptr<conf
     const std::string content_sha = plan_sha::canonical_plan_sha256(plan);
 
     validate_plan_or_decline(plan, path, content_sha);
+
+    // Device-coverage preflight (M17-IR-M5 W3): one-shot missing-kernel
+    // inventory at plan-load time. Opt-in per device: INFINILM_IR_MODEL_DEVICE
+    // names the profiled device; absent/unknown names hit no generated table
+    // and the preflight stays out of the way (§5b behavior unchanged). The
+    // kinds come from the plan's lowered census plus the native layer kinds;
+    // anything outside the device's covered set declines ONCE with the
+    // complete missing list — the preflight may only ADD declines, never
+    // permit anything the vocabulary above declined.
+    {
+        const std::string cov_device = env_or("INFINILM_IR_MODEL_DEVICE", "");
+        if (!cov_device.empty()) {
+            const auto &tables = device_op_coverage_tables();
+            const auto table_it = tables.find(cov_device);
+            if (table_it != tables.end()) {
+                std::set<std::string> lowered_kinds;
+                const auto lowered_it = plan.find("lowered");
+                if (lowered_it != plan.end() && lowered_it->is_object()) {
+                    const auto inner_it = lowered_it->find("lowered");
+                    if (inner_it != lowered_it->end() && inner_it->is_object()) {
+                        const auto census_it = inner_it->find("census");
+                        if (census_it != inner_it->end() && census_it->is_object()) {
+                            for (auto kit = census_it->begin(); kit != census_it->end(); ++kit) {
+                                lowered_kinds.insert(kit.key());
+                            }
+                        }
+                    }
+                }
+                const auto native_lookup = plan.find("native");
+                if (native_lookup != plan.end() && native_lookup->is_object()) {
+                    const auto layer_kinds_it = native_lookup->find("layer_kinds");
+                    if (layer_kinds_it != native_lookup->end() && layer_kinds_it->is_object()) {
+                        for (auto bkit = layer_kinds_it->begin(); bkit != layer_kinds_it->end(); ++bkit) {
+                            if (bkit->is_array()) {
+                                for (const auto &kind : *bkit) {
+                                    if (kind.is_string()) lowered_kinds.insert(kind.get<std::string>());
+                                }
+                            }
+                        }
+                    }
+                }
+                std::vector<std::string> missing;
+                for (const auto &kind : lowered_kinds) {
+                    if (table_it->second.count(kind) == 0) missing.push_back(kind);
+                }
+                if (!missing.empty()) {
+                    std::string list;
+                    for (size_t i = 0; i < missing.size(); ++i) {
+                        list += missing[i];
+                        if (i + 1 < missing.size()) list += ", ";
+                    }
+                    throw std::invalid_argument(
+                        "infinilm::models::ir_model: PlanDecline — plan '" + path
+                        + "': device '" + cov_device + "' coverage: missing [" + list + "]");
+                }
+            }
+        }
+    }
 
     // Merge the embedded config block (top-level `config`), stash the parsed
     // plan for the per-layer classes, and pin BOTH digests: the file-bytes
