@@ -51,6 +51,7 @@ Contents: [1. What IrModel is](#1-what-irmodel-is) ·
 [8. Parity / serving verification](#8-parity--serving-verification-recipes) ·
 [9. Programmatic plan check](#9-programmatic-plan-check) ·
 [10. Performance parity](#10-performance-parity) ·
+[Device portability](#device-portability) ·
 [Appendix: coming from vLLM](#appendix-coming-from-vllm)
 
 ## 1. What IrModel is
@@ -507,6 +508,27 @@ Qwen3-235B-A22B CPU TP1 bf16 `079ccd65…` (all == the native family, per
 STATE.md). The serving band exists to catch flag divergence — a fused flag
 flipping shows up as a tiny systematic logits change that bitwise-equality at
 TP4 reduction order would not isolate — not to measure speed.
+
+## Device portability
+
+**One plan artifact rebuilds on any device the vendored runtime covers.** The
+artifact carries no target-device pin: the builder is a frontend product (CPU-only
+capture; all capture-time `device` constants are `"cpu"` placeholders), and the
+embedded `native` block holds only device-agnostic structure (layer kinds, fused
+flags, config, digests). Device selection happens at serve time via `--device`
+(`cpu`, `mars`, …): the C++ templates re-derive the device-gated construction
+flags per device, and the operator dispatcher binds each plan op to that
+device's implementation. TP is likewise not pinned — the same artifact served at
+TP1 and TP4 across the milestones (weight recipes shard per rank at load).
+
+Verified evidence (same plan file, multiple devices): the Qwen3-8B decode plan
+served bitwise-identically on CPU TP1 (`6b4dd793…`) and mars GPU TP1/TP4
+(`410135c4…` on both); the Source-B vllm plan (captured on CPU) served
+bitwise-identical on GPU (`410135c4…`).
+
+Boundary: portability means runtime portability, not unlimited kernel coverage.
+A device lacking kernels for a plan op fails via the not-implemented contract
+(§7 — named op at first submit), never a silent degradation.
 
 ## Appendix: coming from vLLM
 
