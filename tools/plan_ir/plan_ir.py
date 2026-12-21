@@ -32,6 +32,13 @@ import os
 import re
 from collections import Counter, defaultdict
 
+try:
+    import profiles as _profiles          # sibling module (tools/plan_ir/ layout)
+except ImportError:                       # plan_ir imported from another root
+    import sys as _sys
+    _sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import profiles as _profiles
+
 SCHEMA = "infinitorch-plan-ir/0"
 
 # ---------------------------------------------------------------------------------------
@@ -317,11 +324,19 @@ def lp_outputs_placeholder(plan):
     return [o for o in plan.get("outputs", []) if isinstance(o, str)]
 
 
-def lower(plan, tp_table=DEFAULT_TP_TABLE, fuse_qkv=True, fuse_gateup=True):
+def lower(plan, tp_table=DEFAULT_TP_TABLE, fuse_qkv=True, fuse_gateup=True, device_profile=None):
     """Two phases: (A) pattern matches fold whole subgraphs into lowered ops, anchored at a
     representative node; (B) a linear sweep emits anchors in program order and lowers the rest.
     Order matters: islands (rms) -> rope -> rope table -> attention/KV -> MLP -> QKV, so that
-    ancestor walks of a face stop at nodes another match already owns."""
+    ancestor walks of a face stop at nodes another match already owns.
+
+    ``device_profile`` ("cpu"|"mars", M17-IR-M5 W1): None (the default) keeps the emitted
+    lowering byte-identical to today. A profile runs the SAME lowering and then applies the
+    device's fusion decisions as a RECORDING pass (``profile_variants`` below): it marks the
+    lowered add+rms_norm pairs the device's runtime submits as ONE fused kernel. It does not
+    restructure SSA — the vendored IrModel runtime decides split-vs-fused itself (rmsnorm.cpp
+    ``forward_inplace``), so the variant is the derivation record + the preflight input, and
+    the plan stays portable (base plan untouched)."""
     g = _Graph(plan)
     for rid in g.order:                      # export guards are no-ops — fold first
         n = g.nodes[rid]
@@ -920,7 +935,115 @@ def lower(plan, tp_table=DEFAULT_TP_TABLE, fuse_qkv=True, fuse_gateup=True):
                 op[k] = emitted.get(g.resolve(op[k]), op[k])
     return {"schema": SCHEMA, "sha256": plan["_sha256"], "provenance": plan["provenance"], "config": plan["config"],
             "ops": ops, "derived": derived, "inputs": plan["inputs"], "weights": plan["weights"],
-            "outputs": [emitted.get(g.resolve(o), g.resolve(o)) for o in plan["outputs"] if isinstance(o, str)]}
+            "outputs": [emitted.get(g.resolve(o), g.resolve(o)) for o in plan["outputs"] if isinstance(o, str)],
+            **({"profile": _apply_profile(ops, device_profile)} if device_profile else {})}
+
+
+PROFILE_VARIANT_SCHEMA = "infinilm-plan-profile-variant/0"
+
+
+def _apply_profile(ops, device_profile):
+    """M17-IR-M5 W1: apply a device profile's fusion decisions onto the lowered ops.
+
+    The runtime resolution this records (read of csrc/layers/normalization/rmsnorm.cpp,
+    ``RMSNorm::forward_inplace``, and the vendored templates 2026-12-22): the served IrModel
+    graph does NOT take a plan flag — with a residual present, kMars (and cpu/nvidia/…)
+    UNCONDITIONALLY submit ``infini::ops::FusedAddRmsNorm`` (symbol
+    Operator<FusedAddRmsNorm, Device::Type 11> in the built _infinilm extension). The residual
+    add never runs as a separate Add on mars. So the profile's job is (a) the lowered record
+    matching what the runtime actually executes, and (b) the coverage preflight — not a
+    runtime switch. Each add lowered op whose output feeds an rms_norm lowered op is marked
+    ``fused_add_rms_norm``; the residual passthrough (the add's other use) stays SSA-identical.
+    """
+    prof = _profiles.get_profile(device_profile)
+    fused_name = None
+    f = prof["fusions"].get("add_rms_norm")
+    if f and f.get("enabled"):
+        fused_name = f["emit"]
+    rms_ids = {op["out"]: op for op in ops if op["kind"] == "rms_norm"}
+    pairs = []
+    if fused_name:
+        for op in ops:
+            if op["kind"] != "add":
+                continue
+            user = next((r for r in ops if r["kind"] == "rms_norm"
+                         and r.get("x") == op["out"]), None)
+            if user is not None:
+                op["fused"] = fused_name
+                user["fused"] = fused_name
+                pairs.append({"add": op["id"], "rms_norm": user["id"], "kind": fused_name,
+                              "native": f["native"]})
+    return {"schema": PROFILE_VARIANT_SCHEMA, "device": device_profile,
+            "profiles_schema": _profiles.PROFILES_SCHEMA,
+            "base_plan_sha256": None,          # filled by the sidecar writer
+            "fused_op": fused_name, "fused_pairs": pairs,
+            "coverage_gaps": _profiles.coverage_gaps(device_profile),
+            "enabled_fusions": _profiles.enabled_fusions(device_profile)}
+
+
+def coverage_preflight(lp, device):
+    """M17-IR-M5 preflight: one-shot inventory of plan-native ops × device kernels (torch-free).
+
+    Maps every lowered op kind to the device's native op via the profile's kernel_variants
+    and checks each against the vendored inventory (profiles.check_inventory). Returns
+    {covered, gaps, fusions_disabled} — a gap is named, never silent (the ni contract)."""
+    prof = _profiles.get_profile(device)
+    variants = prof["kernel_variants"]
+    kinds = Counter(op["kind"] for op in lp["ops"])
+    covered, gaps = [], []
+    for kind, n in sorted(kinds.items()):
+        native = variants.get(kind)
+        if native is None:
+            if kind in ("view", "narrow", "ar", "stub") or kind.startswith("face."):
+                native = kind + " (engine face / view — not a device kernel)"
+                covered.append({"kind": kind, "native": native, "count": n})
+            else:
+                gaps.append({"kind": kind, "native": None, "count": n,
+                             "reason": "no kernel_variants entry in the " + device + " profile"})
+            continue
+        if "|" in native:
+            ok = any(_profiles.check_inventory(a, device) for a in native.split("|"))
+            chosen = next((a.strip() for a in native.split("|")
+                           if _profiles.check_inventory(a.strip(), device)), native)
+        else:
+            ok = _profiles.check_inventory(native, device)
+            chosen = native
+        entry = {"kind": kind, "native": chosen, "count": n}
+        (covered if ok else gaps).append(
+            entry if ok else {**entry, "reason": "op not in the vendored " + device + " inventory"})
+    return {"device": device, "covered": covered, "gaps": gaps,
+            "fusions_disabled": [{"pattern": name, "native": f["native"],
+                                  "reason": f.get("coverage") + ": " + (
+                                      "no infini::ops submit site in csrc" if f.get("coverage") == "vendored-only"
+                                      else "disabled in profile")}
+                                 for name, f in prof["fusions"].items() if not f.get("enabled")]}
+
+
+def profile_sidecar(plan, device, out_path=None):
+    """W1 variant artifact: a SIDEcar JSON ``<plan>.profile.<device>.json`` — the base plan
+    file stays byte-identical (portability contract, milestone §2.2). Shape:
+    {schema, device, base_plan_sha256, fused_op, fused_pairs[], coverage_gaps,
+     enabled_fusions, preflight}. Validate against SCHEMA; torch-free."""
+    raw = open(plan, "rb").read()
+    loaded = json.loads(raw)
+    if loaded.get("schema") != SCHEMA:
+        raise PlanDecline("profile_sidecar", os.path.basename(plan), "unknown Plan IR schema")
+    base_sha = loaded.get("provenance", {}).get("plan_sha256") \
+        or hashlib.sha256(raw).hexdigest()
+    loaded["_sha256"] = base_sha
+    lp = lower(loaded, device_profile=device)
+    pre = coverage_preflight(lp, device)
+    var = dict(lp["profile"])
+    var["base_plan_sha256"] = base_sha
+    var["preflight"] = pre
+    var["source_plan"] = os.path.abspath(plan)
+    if out_path:
+        if not out_path.endswith(".json"):
+            out_path += ".json"
+        with open(out_path, "w") as fh:
+            json.dump(var, fh, indent=1, sort_keys=True)
+            fh.write("\n")
+    return var
 
 
 
