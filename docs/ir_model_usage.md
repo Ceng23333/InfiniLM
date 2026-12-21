@@ -26,7 +26,7 @@ Contents: [1. What IrModel is](#1-what-irmodel-is) ·
 
 ## 1. What IrModel is
 
-- **The plan artifact IS the model definition.** `tools/build_plan.py` exports
+- **The plan artifact IS the model definition.** `tools/plan_ir/build_plan.py` exports
   the checkpoint's forward graph with torch, lowers it into a flat list of
   native ops plus the loader/weight grammar, and pins an embedded `native`
   block (per-layer attention/FFN kinds, fused-weight flags, config, digests).
@@ -42,15 +42,12 @@ Contents: [1. What IrModel is](#1-what-irmodel-is) ·
 
 ## 2. Build a plan
 
-> **Where the builder lives.** `build_plan.py` is a milestone-workspace tool,
-> **not (yet) part of the infinilm repo**: `dec-m1/tools/build_plan.py` on the
-> Mac; on the serving pod it lives in the milestone worktree, e.g.
-> `/private/zenghua/worktrees-irmodel-m3-20261220/tools/build_plan.py`. It is
-> planned for upstreaming as the PR-2 deliverable together with
-> `python/infinilm/plan_ir.py` (which also does not exist yet — see §9). The
-> runtime (`infinilm.server.inference_server`, the IrModel family, the gate)
-> IS in the repo; only the builder and the loader library are still
-> workspace-local.
+> **Where the builder lives.** As of this commit the builder and the loader
+> library **ship with this repository**: `tools/plan_ir/build_plan.py` (torch
+> side, build host only) and `tools/plan_ir/plan_ir.py` (torch-free loader /
+> validator / lowerer, pure stdlib). They are planned for upstreaming verbatim
+> as the PR-2 deliverable. The runtime (`infinilm.server.inference_server`,
+> the IrModel family, the gate) is also in the repo.
 
 The builder runs on the serving pod itself, CPU-only; torch and transformers
 are required only at build time (they are optional extras of the package, and
@@ -59,7 +56,7 @@ when transformers changes).
 
 ```bash
 # provenance: tool from the milestone worktree (not the repo), pod CPU-only
-/opt/conda/bin/python /private/zenghua/worktrees-irmodel-m3-20261220/tools/build_plan.py \
+/opt/conda/bin/python /private/zenghua/worktrees-irmodel-m3-20261220/tools/plan_ir/build_plan.py \
     --model /private/zenghua/Qwen3-0.6B \
     --phase decode --cache static \
     --out /tmp/plans/Qwen3-0.6B.decode.static.plan.json
@@ -370,13 +367,13 @@ same entry serving a verified single completion and a healthy `/health`.
 and **does not exist in this tree** (verified 2026-12-21:
 `/opt/conda/bin/python: No module named infinilm.plan_ir`). Until it lands,
 validate a plan with the equivalent stdlib sequence against
-`tools/plan_ir.py` (`load → validate_raw → lower → validate_lowered →
+`tools/plan_ir/plan_ir.py` (`load → validate_raw → lower → validate_lowered →
 native_spec == embedded native`), which is torch-free. Verified snippet and
 its real output:
 
 ```python
 import sys
-sys.path.insert(0, "<repo>/tools")
+sys.path.insert(0, "<repo>/tools/plan_ir")
 import plan_ir
 
 path = "<plans>/Qwen3-0.6B.decode.static.plan.json"
@@ -532,7 +529,7 @@ shared checkpoint stays pristine, §3). Verified on 2026-12-21, all steps:
 
 ```bash
 # 1. build the plan (workspace tool, §2) — CPU, ~5 min for 8B
-/opt/conda/bin/python $W3/tools/build_plan.py --model /private/zenghua/Qwen3-8B \
+/opt/conda/bin/python $W3/tools/plan_ir/build_plan.py --model /private/zenghua/Qwen3-8B \
     --phase decode --cache static \
     --out $W3/plans/Qwen3-8B.decode.static.plan.json
 # ## PLAN …/Qwen3-8B.decode.static.plan.json: nodes=3394 weights=400 inputs=94 graphs=1 export_s=321.7
