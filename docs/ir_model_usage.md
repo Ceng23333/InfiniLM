@@ -1,5 +1,34 @@
 # IrModel usage guide
 
+## TL;DR
+
+- **IrModel = the plan artifact is the model definition.** Build a plan once
+  (`torch.export` of the checkpoint → native op plan + weight grammar + embedded
+  `native` block), serve it through the stock engine — no per-architecture C++.
+- **Three steps**: (1) `python tools/plan_ir/build_plan.py --model <ckpt> --phase
+  decode --cache static --out plan.json`; (2) make a model dir whose `config.json`
+  carries `"ir_model": "<ABSOLUTE path to plan.json>"` (symlinks to the checkpoint
+  files; **absolute path — relative breaks the C++ gate**, §3); (3) serve with the
+  stock entry (`infinilm.server.inference_server …`), any cache/graph config you
+  like — **the build-time `--cache static` does NOT need to match the serving
+  config** (paged+graph consume the plan's cache faces at runtime; only `--phase
+  decode` must match what you serve).
+- **A/B without touching the checkpoint**: `INFINILM_IR_MODEL_OVERRIDE=<model_type>
+  INFINILM_IR_MODEL_PLAN=<plan>` replaces the stock family process-wide. The env
+  override must name the checkpoint's own model_type (a `qwen3` override on a
+  `qwen3_moe` checkpoint is a **silent no-op** — always confirm the registration
+  line). `INFINILM_IR_MODEL_PLAN` env alone does NOT route to IrModel.
+- **Everything fails closed, with names**: unsupported/missing fields → `PlanDecline`
+  before allocation (no permissive mode; `STRICT=0` is not a bypass); missing
+  quant format → `ValueError: W8A8 requires int-quantized config_groups` at init;
+  missing device op → `… (op: <mangled name>)` at first submit. Never a silent fallback.
+- **Parity is bitwise at TP1** (same kernels); the ±5 % serving band is a
+  **flag-divergence detector**, not a perf claim (fresh 8B example: +1.43 %, §10).
+- **Two plan sources**: Source A = transformers modeling file (default, all
+  template-served families); Source B = `--source vllm` captures the
+  torch.compile'd vLLM-registered model (§ Source B; Qwen3-8B Source-B plan serves
+  bitwise-identical to native; DSv4 declines with the three named mechanisms).
+
 IrModel is InfiniLM's plan-driven model family: the model definition is a
 **plan artifact** built ahead of time from the checkpoint, not hand-written
 per-architecture C++. This guide covers building a plan, serving a checkpoint
