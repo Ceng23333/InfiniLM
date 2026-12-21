@@ -1,0 +1,962 @@
+"""infinitorch plan_ir — Plan IR v0 loader (torch-free): load -> validate -> lower -> plan -> emit.
+
+The IR is the model definition (DESIGN-DEC-ALT-compiled-artifact-20261217.md §4):
+a flat SSA list of ATen ops produced by ``tools/build_plan.py`` from the HF
+model's ExportedProgram, weights external and keyed by their HF state-dict names.
+
+The engine loads it in THIS order — every stage is pure Python, torch-free and
+locally provable (dec-m1/tests/plan_ir_local_proofs.py); nothing touches a device
+before stage 2 and 4 have passed (the ni contract: decline BEFORE allocation):
+
+  1. load(path)                 json + sha256 + schema check
+  2. validate_raw(plan)         census of the RAW artifact: every ATen op must be a known
+                                view / native / bridge / face-anchor / guard, else ni_raise
+  3. lower(plan, tp_table)      P1 face cuts (attention, KV write, rope table) + P2 fusions
+                                (rms_norm island, rope, gate_up+silu_and_mul, qkv) + P4 shard
+                                annotations and AR insertion -> LoweredPlan (SSA of native ops)
+  4. validate_lowered(lp)       census of the LOWERED ops == the ic-native set; every weight
+                                referenced exactly once, every reference resolvable; else ni_raise
+  5. segments(lp)               head / (segA -> ar -> segB -> ar) per layer / tail
+  6. weights(lp)                the loader grammar AS DATA: direct keys + derived (fused) weights
+                                with per-rank slice/concat recipes + shard kinds
+  7. buffers(lp)                fixed-address buffer plan (liveness reuse by shape class)
+  8. make_segment_fn(seg, ctx)  the recorded closure: pybind calls over fixed buffers — the
+                                services/graph/qwen3.py seg_proj/seg_o/seg_mlp shape, generated.
+
+Faces (attention, KV write, rope table, AR) are supplied by the engine through ``ctx`` —
+the loader never names a kernel; it only requires that the face exists (stage 4).
+"""
+import hashlib
+import json
+import os
+import re
+from collections import Counter, defaultdict
+
+SCHEMA = "infinitorch-plan-ir/0"
+
+# ---------------------------------------------------------------------------------------
+# registries — the ni.py contract extended with the ATen names the raw artifact carries
+# ---------------------------------------------------------------------------------------
+RAW_VIEW = {"view", "reshape", "permute", "transpose", "unsqueeze", "squeeze", "expand", "as_strided",
+            "slice", "select", "t", "narrow", "flatten", "alias", "_unsafe_view", "lift_fresh_copy",
+            "detach", "detach_", "clone", "contiguous", "expand_as", "view_as", "chunk", "unbind",
+            "split", "repeat", "swapdims", "movedim"}
+RAW_NATIVE = {"linear": "matmul", "mm": "matmul", "bmm": "matmul", "addmm": "matmul", "matmul": "matmul",
+              "embedding": "embedding", "silu": "silu", "mul": "mul", "mul_": "mul", "add": "add",
+              "add_": "add", "copy_": "copy", "index_copy_": "copy"}
+RAW_BRIDGE = {"pow": "rsqrt", "mean": "rsqrt", "rsqrt": "rsqrt", "cat": "cat", "neg": "mask", "cos": "rope",
+              "sin": "rope", "arange": "arange", "zeros": "full", "full_like": "full", "new_ones": "full",
+              "ones": "full", "empty_like": "full", "le": "mask", "lt": "mask", "ge": "mask", "eq": "mask",
+              "ne": "mask", "__and__": "mask", "index": "gather", "pad": "cat", "sub": "add", "cumsum": "arange",
+              "diff": "arange", "min": "min", "max": "min", "where": "mask", "to": "cast"}
+RAW_FACE = {"scaled_dot_product_attention": "face.attn_kv",
+            "grouped_mm_fallback": "face.moe",                                   # transformers::grouped_mm_fallback
+            "moe_forward": "face.moe", "unified_moe": "face.moe",                 # vllm::moe_forward (Source B)
+            "fused_moe_routed": "face.moe", "fused_experts": "face.moe"}          # infinilm::fused_moe_routed
+RAW_MOE = {"topk": "router", "softmax": "router", "sort": "dispatch", "histc": "dispatch", "index_put_": "dispatch",
+           "div_": "dispatch", "floor_divide": "dispatch", "sum": "combine", "chunk": "dispatch",
+           "<built-in function getitem>": "view", "scatter": "dispatch", "index_add": "combine",
+           "masked_fill": "dispatch", "where": "dispatch", "gather": "dispatch", "repeat_interleave": "dispatch",
+           "empty_like": "view", "zeros_like": "view", "amax": "router", "argmax": "router", "sigmoid": "router",
+           "exp": "router", "log": "router", "scatter_add": "combine", "index_select": "dispatch",
+           "ones_like": "view", "full_like": "view", "tile": "view", "bind": "dispatch", "unbind": "view"}
+RAW_GUARD = {"_assert_tensor_metadata"}      # export-inserted guards: erased, never lowered
+LOWERED_NATIVE = {"matmul", "rms_norm", "embedding", "silu_and_mul", "add", "mul", "copy", "view", "narrow"}
+LOWERED_FACE = {"face.attn_kv", "face.kv_write", "face.rope_table", "face.rope", "face.logits", "face.moe", "ar"}
+
+# dense-GQA TP table (suffix regex over the HF state-dict key after ``layers.N.``); the
+# shim_engine ``_PLAN`` / dist_plan semantics: q/k/v col-local, o row, gate/up col, down row.
+DEFAULT_TP_TABLE = (
+    (r"embed_tokens\.weight$", "replicated", None),
+    (r"self_attn\.(q|k|v)_proj\.weight$", "col_local", 0),
+    (r"self_attn\.o_proj\.weight$", "row", 1),
+    (r"mlp\.(gate|up)_proj\.weight$", "col", 0),
+    (r"mlp\.down_proj\.weight$", "row", 1),
+    (r"(input_layernorm|post_attention_layernorm|q_norm|k_norm)\.weight$", "replicated", None),
+    (r"^norm\.weight$", "replicated", None),
+    (r"lm_head\.weight$", "vocab", 0),
+)
+
+
+class PlanDecline(NotImplementedError):
+    """Structured decline (the ni contract) — raised BEFORE any device allocation."""
+
+    def __init__(self, stage, op, reason, hint="", detail=""):
+        self.stage, self.op, self.reason, self.hint, self.detail = stage, op, reason, hint, detail
+        super().__init__(f"[plan_ir/{stage}] {op}: {reason}" + (f" ({detail})" if detail else ""))
+
+
+# ---------------------------------------------------------------------------------------
+# 1. load
+# ---------------------------------------------------------------------------------------
+def load(path, expect_sha256=None):
+    raw = open(path, "rb").read()
+    sha = hashlib.sha256(raw).hexdigest()
+    if expect_sha256 and sha != expect_sha256:
+        raise PlanDecline("load", os.path.basename(path), "artifact sha256 mismatch", detail=f"{sha} != {expect_sha256}")
+    plan = json.loads(raw)
+    if plan.get("schema") != SCHEMA:
+        raise PlanDecline("load", str(plan.get("schema")), "unknown Plan IR schema", hint=f"expected {SCHEMA}")
+    # content sha = the builder's canonical raw-plan sha when present (what the embedded blocks
+    # were computed against); the file sha above is the integrity check.
+    plan["_sha256"] = plan.get("provenance", {}).get("plan_sha256") or sha
+    return plan
+
+
+def base_op(op):
+    """'aten.add.Tensor' / 'aten::linear.default' / 'method:to' -> 'add' / 'linear' / 'to'."""
+    name = op.split("::")[-1].replace("method:", "")
+    parts = name.split(".")
+    if len(parts) >= 2 and parts[0] in ("aten", "prims", "torch", "transformers", "vllm", "infinilm", "infinitorch"):
+        return parts[1]
+    return parts[0]
+
+
+def ref_kind(ref):
+    if isinstance(ref, str):
+        if ref.startswith("W:"):
+            return "W"
+        if ref.startswith("c:"):
+            return "c"
+        if ref.startswith("in:"):
+            return "in"
+        if ref.startswith("n"):
+            return "n"
+    return "?"
+
+
+def const(ref):
+    return json.loads(ref[2:]) if isinstance(ref, str) and ref.startswith("c:") else ref
+
+
+# ---------------------------------------------------------------------------------------
+# 2. raw census
+# ---------------------------------------------------------------------------------------
+def raw_census(plan):
+    c = Counter(base_op(n["op"]) for n in plan["nodes"])
+    unknown = sorted(o for o in c if o not in RAW_VIEW and o not in RAW_NATIVE and o not in RAW_BRIDGE
+                     and o not in RAW_FACE and o not in RAW_GUARD and o not in RAW_MOE)
+    return {"nodes": sum(c.values()), "distinct": len(c), "census": dict(c.most_common()), "unknown": unknown}
+
+
+def validate_raw(plan):
+    rc = raw_census(plan)
+    if rc["unknown"]:
+        raise PlanDecline("validate_raw", ",".join(rc["unknown"]),
+                          "ATen op outside the sanctioned raw registries",
+                          hint="add a lowering rule (plan_ir.RAW_*) or a face; never a silent fallback",
+                          detail=f"nodes={rc['nodes']}")
+    if plan["provenance"].get("graphs", 1) != 1:
+        raise PlanDecline("validate_raw", "graphs", "artifact has graph breaks (strict=False subgraphs)",
+                          detail=str(plan["provenance"].get("graphs")))
+    return rc
+
+
+# ---------------------------------------------------------------------------------------
+# 3. lower
+# ---------------------------------------------------------------------------------------
+class _Graph:
+    def __init__(self, plan):
+        self.plan = plan
+        self.nodes = {n["id"]: n for n in plan["nodes"]}
+        self.order = [n["id"] for n in plan["nodes"]]
+        self.users = defaultdict(list)
+        for n in plan["nodes"]:
+            for a in n["args"]:
+                for item in (a if isinstance(a, list) else [a]):
+                    if isinstance(item, str) and item in self.nodes:
+                        self.users[item].append(n["id"])
+        self.alias = {}        # folded node -> the id it resolves to
+        self.consumed = set()  # node ids folded into a lowered op
+        self.weights = plan["weights"]
+
+    def resolve(self, rid):
+        # follow aliases through guards / folded views
+        seen = 0
+        while rid in self.alias and seen < 64:
+            rid = self.alias[rid]
+            seen += 1
+        return rid
+
+    def node(self, rid):
+        rid = self.resolve(rid)
+        return self.nodes.get(rid) if isinstance(rid, str) else None
+
+    def op(self, rid):
+        n = self.node(rid)
+        return base_op(n["op"]) if n else None
+
+    def wkey(self, ref):
+        """W:<placeholder> -> HF state-dict key."""
+        return self.weights[ref[2:]]["key"] if isinstance(ref, str) and ref.startswith("W:") else None
+
+    def only_user(self, rid):
+        u = [x for x in self.users.get(self.resolve(rid), []) if x not in self.consumed]
+        return u[0] if len(u) == 1 else None
+
+
+def _match_rmsnorm(g, rid):
+    """HF RMSNorm island anchored at rsqrt: to(x,f32) -> pow -> mean -> +eps -> rsqrt -> mul(x) -> to -> mul(w)."""
+    n = g.node(rid)
+    if not n or base_op(n["op"]) != "rsqrt":
+        return None
+    add = g.node(n["args"][0])
+    if not add or base_op(add["op"]) != "add":
+        return None
+    eps = const(add["args"][1])
+    mean = g.node(add["args"][0])
+    if not mean or base_op(mean["op"]) != "mean":
+        return None
+    pw = g.node(mean["args"][0])
+    if not pw or base_op(pw["op"]) != "pow":
+        return None
+    x32 = g.node(pw["args"][0])
+    if not x32 or base_op(x32["op"]) != "to":
+        return None
+    x = g.resolve(x32["args"][0])
+    mul_xr = g.only_user(rid)
+    if not mul_xr or base_op(g.node(mul_xr)["op"]) != "mul":
+        return None
+    y = mul_xr
+    # optional to(dtype) back
+    uy = g.only_user(y)
+    if uy and base_op(g.node(uy)["op"]) == "to":
+        y = uy
+        uy = g.only_user(y)
+    if not uy or base_op(g.node(uy)["op"]) != "mul":
+        return None
+    args = g.node(uy)["args"]
+    w = next((a for a in args if ref_kind(a) == "W"), None)
+    if w is None:
+        return None
+    folded = [x32["id"], pw["id"], mean["id"], add["id"], rid, mul_xr]
+    if y != mul_xr:
+        folded.append(y)
+    folded.append(uy)
+    return {"kind": "rms_norm", "out": uy, "x": x, "w": g.wkey(w), "eps": eps, "folded": folded,
+            "shape": g.node(uy)["shape"], "dtype": g.node(uy)["dtype"]}
+
+
+def _rotate_half(g, rid):
+    """cat([neg(slice(x, d, 0, h)), slice(x, d, h, None)], -1) -> (x, folded)."""
+    n = g.node(rid)
+    if not n or base_op(n["op"]) != "cat":
+        return None
+    parts = None
+    # export keeps the list operand as a node list in args (we flattened lists to c:[...]) —
+    # find the neg and the second slice through the users of the same x instead
+    return None
+
+
+def _match_rope(g, rid, cos_id, sin_id):
+    """q*cos + rotate_half(q)*sin -> face.rope.  rotate_half = cat([neg(slice q), slice q], -1);
+    cos/sin leaves are the (possibly to/unsqueeze-d) descendants of the cos/sin nodes."""
+    n = g.node(rid)
+    if not n or base_op(n["op"]) != "add":
+        return None
+    a, b = g.resolve(n["args"][0]), g.resolve(n["args"][1])
+    ma, mb = g.node(a), g.node(b)
+    if not ma or not mb or base_op(ma["op"]) != "mul" or base_op(mb["op"]) != "mul":
+        return None
+    for xm, rm in ((ma, mb), (mb, ma)):
+        x = next((t for t in xm["args"] if ref_kind(t) == "n" and t not in (cos_id, sin_id)), None)
+        if x is None:
+            continue
+        rh = next((t for t in rm["args"] if ref_kind(t) == "n"), None)
+        cat = g.node(rh) if rh else None
+        if not cat or base_op(cat["op"]) != "cat":
+            continue
+        folded = {rh, xm["id"], rm["id"], rid}
+        folded.update(_ancestors_consumable(g, rh, stop={g.resolve(x), cos_id, sin_id}))
+        return {"kind": "face.rope", "out": rid, "x": g.resolve(x), "cos": cos_id, "sin": sin_id,
+                "folded": sorted(folded), "shape": n["shape"], "dtype": n["dtype"]}
+    return None
+
+
+def _node_refs(args):
+    for a in args:
+        for item in (a if isinstance(a, list) else [a]):
+            if ref_kind(item) == "n":
+                yield item
+
+
+def _ancestors_consumable(g, rid, stop):
+    """All node ancestors of rid (list operands included), stopping at weights/inputs/nodes in ``stop``."""
+    out, stack = [], [rid]
+    while stack:
+        cur = stack.pop()
+        cur = g.resolve(cur)
+        if cur in out or cur in stop or ref_kind(cur) != "n":
+            continue
+        n = g.node(cur)
+        if n is None:
+            continue
+        out.append(n["id"])
+        stack.extend(_node_refs(n["args"]))
+    return out
+
+
+def lp_outputs_placeholder(plan):
+    return [o for o in plan.get("outputs", []) if isinstance(o, str)]
+
+
+def lower(plan, tp_table=DEFAULT_TP_TABLE, fuse_qkv=True, fuse_gateup=True):
+    """Two phases: (A) pattern matches fold whole subgraphs into lowered ops, anchored at a
+    representative node; (B) a linear sweep emits anchors in program order and lowers the rest.
+    Order matters: islands (rms) -> rope -> rope table -> attention/KV -> MLP -> QKV, so that
+    ancestor walks of a face stop at nodes another match already owns."""
+    g = _Graph(plan)
+    for rid in g.order:                      # export guards are no-ops — fold first
+        n = g.nodes[rid]
+        if base_op(n["op"]) in RAW_GUARD or base_op(n["op"]) in ("detach_", "lift_fresh_copy") \
+                or (base_op(n["op"]) == "add_" and n.get("shape") == []):
+            g.alias[rid] = g.resolve(n["args"][0])
+            g.consumed.add(rid)
+
+    derived, matches = {}, {}                # anchor node id -> [lowered ops]
+
+    def own(op):
+        """Register op under its anchor and claim every node id it defines."""
+        matches.setdefault(op["anchor"], []).append(op)
+        for f in op.pop("folded", []):
+            g.consumed.add(f)
+        for k in ("out", "out2"):
+            if op.get(k) and ref_kind(op[k]) == "n":
+                g.consumed.add(g.resolve(op[k]) if op.get("alias_out", True) else op[k])
+
+    def layer_of(key):
+        m = re.search(r"layers\.(\d+)\.", key or "")
+        return int(m.group(1)) if m else None
+
+    def shard_of(key):
+        if key is None:
+            return None, None
+        k = re.sub(r"^layers\.\d+\.", "", key)
+        for pat, kind, dim in tp_table:
+            if re.search(pat, k):
+                return kind, dim
+        return None, None
+
+    # ---- A1: RMSNorm islands (anchor = final mul(w, ·)) -------------------------------
+    for rid in g.order:
+        if g.op(rid) == "rsqrt" and rid not in g.consumed:
+            m = _match_rmsnorm(g, rid)
+            if m:
+                own({"kind": "rms_norm", "anchor": m["out"], "out": m["out"], "x": m["x"], "key": m["w"],
+                     "eps": m["eps"], "layer": layer_of(m["w"]), "shard": "replicated",
+                     "shape": m["shape"], "dtype": m["dtype"], "folded": m["folded"]})
+    # ---- A2: RoPE (anchor = q*cos + rh(q)*sin) and the rope table (anchor = cos) ---------
+    def leaf(rid):
+        """cos/sin leaf = the node the rope muls consume: follow single-user to/unsqueeze and
+        the default-scaling mul(·, 1.0) chain."""
+        cur = g.resolve(rid)
+        while True:
+            u = g.only_user(cur)
+            if not u or u in g.consumed:
+                return cur
+            un = g.node(u)
+            if g.op(u) in ("to", "unsqueeze") or (g.op(u) == "mul" and any(ref_kind(a) == "c" and const(a) == 1.0 for a in un["args"])):
+                cur = u
+            else:
+                return cur
+    cos_root = next((g.resolve(r) for r in g.order if g.op(r) == "cos"), None)
+    sin_root = next((g.resolve(r) for r in g.order if g.op(r) == "sin"), None)
+    cos_id = leaf(cos_root) if cos_root else None
+    sin_id = leaf(sin_root) if sin_root else None
+    if cos_id and sin_id:
+        for rid in g.order:
+            if g.op(rid) == "add" and rid not in g.consumed:
+                m = _match_rope(g, rid, cos_id, sin_id)
+                if m:
+                    own({"kind": "face.rope", "anchor": rid, "out": rid, "x": m["x"], "cos": cos_id,
+                         "sin": sin_id, "layer": None, "shape": m["shape"], "dtype": m["dtype"],
+                         "folded": m["folded"]})
+        folded = set()
+        for t in (cos_id, sin_id):
+            folded.update(_ancestors_consumable(g, t, stop=set(g.consumed)))
+        if os.environ.get("INFINITORCH_PLAN_IR_DEBUG"):
+            print(f"[plan_ir.debug] cos_root={cos_root} cos_id={cos_id} sin_root={sin_root} sin_id={sin_id} folded={sorted(folded)}")
+        own({"kind": "face.rope_table", "anchor": cos_id, "out": cos_id, "out2": sin_id, "cos": cos_id,
+             "sin": sin_id, "layer": None, "shape": g.node(cos_id)["shape"], "dtype": g.node(cos_id)["dtype"],
+             "folded": sorted(folded - {cos_id, sin_id}), "alias_out": True})
+    # ---- A5: QKV fusion (anchor = q linear) -----------------------------------------------
+    for rid in g.order:
+        n = g.node(rid)
+        if not n or rid in g.consumed or base_op(n["op"]) != "linear" or not fuse_qkv:
+            continue
+        key = g.wkey(n["args"][1])
+        if not (key and re.search(r"self_attn\.q_proj\.weight$", key)):
+            continue
+        x = g.resolve(n["args"][0])
+        sibs = {}
+        for u in g.order:
+            m = g.nodes[u]
+            if u in g.consumed or base_op(m["op"]) != "linear" or g.resolve(m["args"][0]) != x:
+                continue
+            k2 = g.wkey(m["args"][1]) or ""
+            mm = re.search(r"self_attn\.(k|v)_proj\.weight$", k2)
+            if mm:
+                sibs[mm.group(1)] = u
+        if set(sibs) != {"k", "v"}:
+            continue
+        li = layer_of(key)
+        name = f"W_qkv_L{li}"
+        trio = [("q", rid), ("k", sibs["k"]), ("v", sibs["v"])]
+        derived[name] = {"parts": [g.wkey(g.node(s)["args"][1]) for _, s in trio], "dim": 0, "per_rank": True,
+                         "kind": "col_local", "widths": [g.node(s)["shape"][-1] for _, s in trio]}
+        kind, dim = shard_of(key)
+        full = list(g.node(rid)["shape"][:-1]) + [sum(g.node(s)["shape"][-1] for _, s in trio)]
+        own({"kind": "matmul", "anchor": rid, "out": rid + "_qkv", "x": x, "w": n["args"][1], "key": key,
+             "derived": name, "shard": kind, "shard_dim": dim, "layer": li, "shape": full,
+             "dtype": g.node(rid)["dtype"], "folded": [], "alias_out": False})
+        off = 0
+        for tag, s in trio:
+            w = g.node(s)["shape"][-1]
+            own({"kind": "narrow", "anchor": rid, "out": s, "x": rid + "_qkv", "dim": 2, "start": off, "len": w,
+                 "layer": li, "shape": g.node(s)["shape"], "dtype": g.node(s)["dtype"], "folded": []})
+            off += w
+
+    # ---- A3: attention + KV write (anchor = scaled_dot_product_attention) — LAST, so its
+    #           ancestor walks stop at the nodes the earlier matches already own ----------------
+    for rid in g.order:
+        if g.op(rid) == "scaled_dot_product_attention" and rid not in g.consumed:
+            n = g.node(rid)
+            q = g.resolve(n["args"][0])
+            kv_new, kv_idx, folded = [], None, set()
+            for arg in n["args"][1:3]:
+                for a in _ancestors_consumable(g, g.resolve(arg), stop=set(g.consumed) | {q}):
+                    folded.add(a)
+                    if g.op(a) == "index_copy_":
+                        nn = g.node(a)
+                        kv_idx = g.resolve(nn["args"][2])
+                        kv_new.append(g.resolve(nn["args"][3]))
+            if len(n["args"]) > 3:
+                folded.update(_ancestors_consumable(g, g.resolve(n["args"][3]), stop=set(g.consumed)))
+            ops = []
+            if len(kv_new) == 2:
+                ops.append({"kind": "face.kv_write", "anchor": rid, "out": rid + "_kv", "k": kv_new[0],
+                            "v": kv_new[1], "idx": kv_idx, "layer": None, "shape": None, "dtype": None,
+                            "folded": [], "alias_out": False})
+            ops.append({"kind": "face.attn_kv", "anchor": rid, "out": rid, "q": q,
+                        "k": kv_new[0] if kv_new else g.resolve(n["args"][1]),
+                        "v": kv_new[1] if kv_new else g.resolve(n["args"][2]),
+                        "layer": None, "shape": n["shape"], "dtype": n["dtype"], "folded": sorted(folded)})
+            for op in ops:
+                own(op)
+    # ---- A4: MLP  gate/up -> fused GEMM -> silu_and_mul -> down (anchor = gate linear) ------
+    for rid in g.order:
+        n = g.node(rid)
+        if not n or rid in g.consumed or base_op(n["op"]) != "linear" or not fuse_gateup:
+            continue
+        key = g.wkey(n["args"][1])
+        if not (key and re.search(r"mlp\.gate_proj\.weight$", key)):
+            continue
+        x = g.resolve(n["args"][0])
+        up = next((u for u in g.order if u not in g.consumed and base_op(g.nodes[u]["op"]) == "linear"
+                   and g.resolve(g.nodes[u]["args"][0]) == x
+                   and (g.wkey(g.nodes[u]["args"][1]) or "").endswith("mlp.up_proj.weight")), None)
+        sil = next((u for u in g.users.get(rid, []) if g.op(u) == "silu"), None)
+        mul = next((u for u in g.users.get(sil, []) if g.op(u) == "mul"), None) if sil else None
+        down = g.only_user(mul) if mul else None
+        if not (up and sil and mul and down and base_op(g.node(down)["op"]) == "linear"):
+            continue
+        li = layer_of(key)
+        name = f"W_gateup_L{li}"
+        gw, uw = g.node(rid)["shape"][-1], g.node(up)["shape"][-1]
+        derived[name] = {"parts": [key, g.wkey(g.node(up)["args"][1])], "dim": 0, "per_rank": True, "kind": "col",
+                         "widths": [gw, uw]}
+        kind, dim = shard_of(key)
+        own({"kind": "matmul", "anchor": rid, "out": rid, "x": x, "w": n["args"][1], "key": key, "derived": name,
+             "shard": kind, "shard_dim": dim, "layer": li, "shape": list(g.node(rid)["shape"][:-1]) + [gw + uw],
+             "dtype": g.node(rid)["dtype"], "folded": [up, sil]})
+        own({"kind": "silu_and_mul", "anchor": rid, "out": mul, "x": rid, "layer": li,
+             "shape": list(g.node(rid)["shape"][:-1]) + [gw], "dtype": g.node(rid)["dtype"], "folded": []})
+        own({"kind": "matmul", "anchor": rid, "out": down, "x": mul, "w": g.node(down)["args"][1],
+             "key": g.wkey(g.node(down)["args"][1]), "shard": shard_of(g.wkey(g.node(down)["args"][1]))[0],
+             "shard_dim": shard_of(g.wkey(g.node(down)["args"][1]))[1], "layer": li,
+             "shape": g.node(down)["shape"], "dtype": g.node(down)["dtype"], "folded": []})
+        dk = g.wkey(g.node(down)["args"][1])
+        if shard_of(dk)[0] == "row":
+            own({"kind": "ar", "anchor": rid, "out": down + "_ar", "x": down, "layer": li,
+                 "shape": g.node(down)["shape"], "dtype": g.node(down)["dtype"], "folded": [], "alias_out": False})
+            g.alias[down] = down + "_ar"
+    # ---- A6: MoE face by reachability (anchor = the opaque expert GEMM op) ----------------------
+    def _expand(seed):
+        """Region = everything the expert GEMMs read (ancestors) and everything they feed
+        (descendants) up to the layer's residual add; stops at nodes other matches own."""
+        region = {g.resolve(seed)}
+        while True:
+            grew = False
+            for rid in list(region):
+                n = g.node(rid)
+                if n is None:
+                    continue
+                for a in _node_refs(n["args"]):                      # ancestors
+                    a = g.resolve(a)
+                    if a not in region and a not in g.consumed:
+                        region.add(a)
+                        grew = True
+                for u in g.users.get(rid, []):                      # descendants
+                    u = g.resolve(u)
+                    if u in region or u in g.consumed:
+                        continue
+                    un = g.node(u)
+                    if un is not None and base_op(un["op"]) == "add":
+                        continue                                   # the residual add stays an op
+                    region.add(u)
+                    grew = True
+            if not grew:
+                return region
+
+    anchors = [rid for rid in g.order if rid not in g.consumed and base_op(g.nodes[rid]["op"]) in RAW_FACE
+               and RAW_FACE[base_op(g.nodes[rid]["op"])] == "face.moe"]
+    groups = []                                                  # [region sets], merged on overlap
+    for rid in anchors:
+        if any(rid in r for r in groups):
+            continue
+        region = _expand(rid)
+        groups = [r for r in groups if not (r & region)] + [r for r in groups if (r & region)]
+        merged = set(region)
+        for r in list(groups):
+            if r & region:
+                merged |= r
+                groups.remove(r)
+        groups.append(merged)
+    for region in groups:
+        keys = []
+        for rid in sorted(region, key=lambda x: int(x[1:]) if x[1:].isdigit() else 0):
+            for a in g.nodes[rid]["args"]:
+                for item in (a if isinstance(a, list) else [a]):
+                    if ref_kind(item) == "W":
+                        k = g.wkey(item)
+                        if k not in keys:
+                            keys.append(k)
+        li = next((layer_of(k) for k in keys if layer_of(k) is not None), None)
+        x_in = None
+        for rid in region:
+            for a in _node_refs(g.nodes[rid]["args"]):
+                a = g.resolve(a)
+                if a not in region and ref_kind(a) == "n":
+                    x_in = a
+        outs = [rid for rid in region if all(g.resolve(u) in region for u in g.users.get(rid, []))]
+        out = g.resolve(outs[0]) if outs else sorted(region)[0]
+        own({"kind": "face.moe", "anchor": sorted(region)[0], "out": out, "x": x_in, "keys": keys, "layer": li,
+             "shape": g.node(out)["shape"], "dtype": g.node(out)["dtype"], "folded": sorted(region - {out}),
+             "alias_out": False})
+        if li is not None:
+            own({"kind": "ar", "anchor": sorted(region)[0], "out": out + "_ar", "x": out, "layer": li,
+                 "shape": g.node(out)["shape"], "dtype": g.node(out)["dtype"], "folded": [], "alias_out": False})
+            g.alias[out] = out + "_ar"
+
+    # ---- B: linear sweep — anchors fire, plain ops lower, leftovers decline ----------------
+    ops, emitted = [], {}
+
+    def emit(op):
+        op["id"] = f"L{len(ops)}"
+        ops.append(op)
+        if op.get("out") and ref_kind(op["out"]) == "n":
+            emitted[g.resolve(op["out"])] = op["id"]
+        if op.get("out2") and ref_kind(op["out2"]) == "n":
+            emitted[g.resolve(op["out2"])] = op["id"] + "_sin"
+        op.pop("anchor", None)
+
+    def plain_matmul(rid, n):
+        key = g.wkey(n["args"][1])
+        kind, dim = shard_of(key)
+        emit({"kind": "matmul", "out": rid, "x": g.resolve(n["args"][0]), "w": n["args"][1], "key": key,
+              "shard": kind, "shard_dim": dim, "layer": layer_of(key), "shape": n["shape"], "dtype": n["dtype"]})
+        if kind == "row":
+            emit({"kind": "ar", "out": rid + "_ar", "x": rid, "layer": layer_of(key), "shape": n["shape"],
+                  "dtype": n["dtype"]})
+            g.alias[rid] = rid + "_ar"
+
+    for rid in g.order:
+        if rid in matches:
+            for op in matches[rid]:
+                emit(op)
+            continue
+        if rid in g.consumed:
+            continue
+        n = g.node(rid)
+        if n is None:
+            continue
+        b = base_op(n["op"])
+        if b == "linear":
+            plain_matmul(rid, n)
+            continue
+        if b in ("add", "mul", "embedding"):
+            args = [g.resolve(a) if ref_kind(a) == "n" else a for a in n["args"]]
+            key = next((g.wkey(a) for a in args if ref_kind(a) == "W"), None)
+            emit({"kind": {"add": "add", "mul": "mul", "embedding": "embedding"}[b], "out": rid, "args": args,
+                  "key": key, "layer": layer_of(key), "shard": "replicated" if key else None,
+                  "shape": n["shape"], "dtype": n["dtype"]})
+            continue
+        if b in RAW_VIEW:
+            args = [g.resolve(a) if ref_kind(a) == "n" else a for a in n["args"]]
+            emit({"kind": "view", "view": b, "out": rid, "args": args, "layer": None, "shape": n["shape"],
+                  "dtype": n["dtype"]})
+            continue
+        emit({"kind": "UNLOWERED", "op": n["op"], "out": rid, "args": n["args"], "layer": None,
+              "shape": n["shape"], "dtype": n["dtype"]})
+
+    # dead-view elimination: producers whose outputs no surviving op reads (mask-arithmetic leftovers)
+    while True:
+        used = set()
+        for op in ops:
+            used.update(_node_refs(op.get("args", [])))
+            used.update(op[k] for k in ("x", "k", "v", "q", "cos", "sin", "idx") if k in op and ref_kind(op[k]) == "n")
+        used.update(o for o in lp_outputs_placeholder(plan) if isinstance(o, str))
+        dead = [op for op in ops if op["kind"] in ("view", "UNLOWERED") and op.get("out") not in used]
+        if not dead:
+            break
+        for op in dead:
+            ops.remove(op)
+
+    # layer indices for face ops inherit from their neighbouring matmul in program order
+    cur = None
+    for op in ops:
+        if op.get("layer") is not None:
+            cur = op["layer"]
+        elif op["kind"] in ("view", "add", "mul", "face.kv_write", "face.attn_kv", "face.rope"):
+            op["layer"] = cur          # per-layer ops without a weight key inherit their neighbours
+    # faces with alias_out False still define their output: register them
+    for op in ops:
+        if op.get("out") and ref_kind(op["out"]) == "n":
+            emitted.setdefault(g.resolve(op["out"]), op["id"])
+
+    def repair(rid):
+        """Reference to a node folded into a face (e.g. a view between the v narrow and the KV
+        write): resolve to the nearest lowered ANCESTOR's output — pure views in between are the
+        face's to apply."""
+        r = g.resolve(rid)
+        if r in emitted:
+            return emitted[r]
+        seen, stack = set(), [r]
+        while stack:
+            cur = stack.pop(0)
+            if cur in seen:
+                continue
+            seen.add(cur)
+            cur = g.resolve(cur)
+            if cur in emitted:
+                return emitted[cur]
+            if ref_kind(cur) != "n":
+                return cur                    # terminal: step input / weight / constant
+            n = g.node(cur)
+            if n is not None:
+                stack.extend(_node_refs(n["args"]))
+        return r
+
+    for op in ops:   # resolve SSA references to lowered op ids
+        names = [k for k in ("x", "k", "v", "q", "cos", "sin", "idx") if k in op]
+        for k in names:
+            if ref_kind(op[k]) == "n":
+                op[k] = repair(op[k])
+        op["args"] = [repair(a) if ref_kind(a) == "n" else a for a in op.get("args", [])]
+        for k in ("out", "out2"):
+            if op.get(k) and ref_kind(op[k]) == "n":
+                op[k] = emitted.get(g.resolve(op[k]), op[k])
+    return {"schema": SCHEMA, "sha256": plan["_sha256"], "provenance": plan["provenance"], "config": plan["config"],
+            "ops": ops, "derived": derived, "inputs": plan["inputs"], "weights": plan["weights"],
+            "outputs": [emitted.get(g.resolve(o), g.resolve(o)) for o in plan["outputs"] if isinstance(o, str)]}
+
+
+
+# ---------------------------------------------------------------------------------------
+# 4. lowered census — the ni contract, static
+# ---------------------------------------------------------------------------------------
+def lowered_census(lp):
+    c = Counter(op["kind"] if op["kind"] != "view" else "view" for op in lp["ops"])
+    bad = sorted({(op["kind"], op.get("op", "")) for op in lp["ops"] if op["kind"] not in LOWERED_NATIVE | LOWERED_FACE})
+    return {"nodes": len(lp["ops"]), "distinct": len(c), "census": dict(c.most_common()), "unsanctioned": bad}
+
+
+def validate_lowered(lp):
+    lc = lowered_census(lp)
+    if lc["unsanctioned"]:
+        raise PlanDecline("validate_lowered", ";".join(f"{k}:{o}" for k, o in lc["unsanctioned"]),
+                          "lowered op outside the ic-native set", hint="add a face or a pass; never a torch fallback",
+                          detail=f"nodes={lc['nodes']}")
+    refs = Counter(op["key"] for op in lp["ops"] if op.get("key") and not op.get("derived"))
+    for op in lp["ops"]:
+        for k in op.get("keys", []):
+            refs[k] += 1
+    for name, rec in lp["derived"].items():
+        for p in rec["parts"]:
+            refs[p] += 1
+    params = {v["key"] for v in lp["weights"].values() if v.get("kind", "param") == "param"}
+    missing = sorted(k for k in refs if k not in params)
+    unused = sorted(params - set(refs))
+    if missing or unused:
+        raise PlanDecline("validate_lowered", "weights", "loader parity failed (0 missing / 0 unexpected)",
+                          detail=f"missing={missing[:4]} unexpected={unused[:4]}")
+    for op in lp["ops"]:
+        if op["kind"] == "matmul" and op.get("shard") is None:
+            raise PlanDecline("validate_lowered", op["key"], "no TP shard kind for this weight",
+                              hint="extend the tp_table (dist_plan) — never infer by size equality")
+    return lc
+
+
+# ---------------------------------------------------------------------------------------
+# 5. segments — head / (segA -> ar -> segB -> ar) x layer / tail
+# ---------------------------------------------------------------------------------------
+def segments(lp):
+    """head (embed, rope table) | per layer: segA ... AR, segB ... AR | tail.  Ops that follow a
+    layer's second AR (the residual add) open the NEXT layer's segA — the FF-M4 cut law: every
+    segment ends at an in-graph AR; the residual add after the down-proj AR is consumed by the
+    next layer's first norm (today's ``input_layernorm(hidden, residual)`` fused add-rms)."""
+    segs, cur, layer, n_ar = [], [], None, 0
+
+    def flush(tag):
+        nonlocal cur
+        if cur:
+            segs.append({"name": f"{tag}_L{layer}", "ops": cur, "layer": layer})
+            cur = []
+
+    for op in lp["ops"]:
+        li = op.get("layer")
+        if layer is None and li is None and n_ar == 0 and not segs:
+            cur.append(op)                      # head
+            continue
+        if li is None:                           # tail: final residual add(s), final norm, logits
+            if layer is not None and n_ar == 2:
+                layer = None                     # the pending add(s) continue into the tail
+            cur.append(op)
+            continue
+        if li != layer:
+            if layer is None and cur:
+                segs.append({"name": "head", "ops": cur, "layer": None})
+                cur = []
+            elif layer is not None and n_ar != 2:
+                flush("segA" if n_ar == 0 else "segB")
+            layer, n_ar = li, 0                  # n_ar == 2: carry the residual add into segA_L{li}
+        cur.append(op)
+        if op["kind"] == "ar":
+            n_ar += 1
+            flush("segA" if n_ar == 1 else "segB")
+    if cur:
+        segs.append({"name": "tail" if layer is None else f"segA_L{layer}", "ops": cur, "layer": layer})
+    return segs
+
+
+# ---------------------------------------------------------------------------------------
+# 6. weights — the loader grammar as data
+# ---------------------------------------------------------------------------------------
+def weights(lp, rank=0, tp=1):
+    """The loader grammar as data: {param_key: {shape, shard, dim, slice}} for EVERY checkpoint
+    tensor (direct use or as a part of a derived/fused weight), plus the derived recipes
+    (per-rank slices of the parts, then concat — the fused qkv / gate_up packing the vendored
+    loader used to hand-port)."""
+    shapes = {v["key"]: v["shape"] for v in lp["weights"].values() if v.get("kind", "param") == "param"}
+    out = {"params": {}, "derived": {}}
+
+    def sl(shape, dim):
+        if tp <= 1 or dim is None:
+            return None
+        n = shape[dim]
+        return [rank * n // tp, (rank + 1) * n // tp]
+
+    for key, shape in shapes.items():
+        out["params"][key] = {"shape": shape, "shard": None, "dim": None, "slice": None, "used_by": []}
+    for op in lp["ops"]:
+        if op["kind"] == "matmul" and not op.get("derived"):
+            rec = out["params"][op["key"]]
+            rec.update({"shard": op["shard"], "dim": op.get("shard_dim"), "slice": sl(rec["shape"], op.get("shard_dim"))})
+            rec["used_by"].append(op["id"])
+        elif op["kind"] == "rms_norm":
+            out["params"][op["key"]].update({"shard": "replicated"})
+            out["params"][op["key"]]["used_by"].append(op["id"])
+        elif op["kind"] == "face.moe":
+            for k in op.get("keys", []):
+                rec = out["params"][k]
+                rec.update({"shard": "expert" if ".experts." in k else "replicated"})
+                rec["used_by"].append(op["id"])
+        elif op["kind"] == "embedding":
+            k = lp["weights"][op["args"][0][2:]]["key"]
+            out["params"][k].update({"shard": "replicated"})
+            out["params"][k]["used_by"].append(op["id"])
+    for name, rec in lp["derived"].items():
+        parts = []
+        for p in rec["parts"]:
+            shp = shapes[p]
+            rec_p = out["params"][p]
+            rec_p.update({"shard": rec["kind"], "dim": rec["dim"], "slice": sl(shp, rec["dim"])})
+            rec_p["used_by"].append(name)
+            parts.append({"key": p, "shape": shp, "slice": rec_p["slice"]})
+        out["derived"][name] = {"parts": parts, "concat_dim": rec["dim"], "per_rank": True,
+                                "shard": rec["kind"], "widths": rec.get("widths")}
+    return out
+
+
+# ---------------------------------------------------------------------------------------
+# 7. buffers — fixed-address plan with liveness reuse by (shape, dtype)
+# ---------------------------------------------------------------------------------------
+def buffers(lp):
+    defs, last_use = {}, {}
+    for i, op in enumerate(lp["ops"]):
+        defs[op["out"]] = op
+        for a in [op.get(k) for k in ("x", "k", "v", "q", "cos", "sin", "idx")] + list(op.get("args", [])):
+            if isinstance(a, str) and a.startswith("L"):
+                last_use[a] = i
+    pinned = set(lp["outputs"]) | {op["cos"] for op in lp["ops"] if op["kind"] == "face.rope"}
+    free, assign, n_alloc = defaultdict(list), {}, 0
+    for i, op in enumerate(lp["ops"]):
+        if op["kind"] in ("ar", "face.attn_kv", "face.kv_write", "view", "narrow", "face.rope_table"):
+            assign[op["out"]] = None   # faces/views own or alias storage
+        elif op["kind"] == "face.rope":
+            assign[op["out"]] = ("alias", op["x"])   # in-place on the operand (rotary_embedding_ semantics)
+        else:
+            key = (tuple(op["shape"]) if op.get("shape") else None, op.get("dtype"))
+            if free.get(key):
+                assign[op["out"]] = ("buf", free[key].pop())
+            else:
+                assign[op["out"]] = ("buf", f"B{n_alloc}")
+                n_alloc += 1
+        for a in [op.get(k) for k in ("x", "k", "v", "q", "cos", "sin", "idx")] + list(op.get("args", [])):
+            if isinstance(a, str) and a.startswith("L") and a in defs and last_use.get(a) == i and a not in pinned \
+                    and (assign.get(a) or ("",))[0] == "buf":
+                d = defs[a]
+                free[(tuple(d["shape"]) if d.get("shape") else None, d.get("dtype"))].append(assign[a][1])
+    return {"n_buffers": n_alloc, "assign": assign}
+
+
+# ---------------------------------------------------------------------------------------
+# 8. emit — the recorded closure (pybind over fixed buffers; faces supplied by the engine)
+# ---------------------------------------------------------------------------------------
+def op_calls(op):
+    """Declarative call list for one lowered op — the exact pybind forms of services/graph/qwen3.py."""
+    k = op["kind"]
+    if k == "rms_norm":
+        return [("C.rms_norm_", [op["out"], op["x"], op["key"]], {"eps": op["eps"]})]
+    if k == "matmul":
+        return [("C.matmul_", [op["out"], op["x"], op.get("derived") or op["key"]], {"alpha": 1.0})]
+    if k == "silu_and_mul":
+        return [("C.silu_and_mul_", [op["out"], op["x"]], {})]
+    if k == "add":
+        return [("C.add_", [op["out"]] + op["args"], {})]
+    if k == "mul":
+        return [("C.mul_", [op["out"]] + op["args"], {})]
+    if k == "embedding":
+        return [("C.embedding_", [op["out"], op["args"][1], op["args"][0]], {})]
+    if k == "narrow":
+        return [("view.narrow", [op["out"], op["x"]], {"dim": op["dim"], "start": op["start"], "len": op["len"]})]
+    if k == "view":
+        return [(f"view.{op['view']}", [op["out"]] + op["args"], {})]
+    if k == "ar":
+        return [("face.ar", [op["x"]], {"out": op["out"]})]
+    if k == "face.moe":
+        return [("face.moe", [op["out"], op["x"]], {"keys": op.get("keys", [])})]
+    if k.startswith("face."):
+        keys = [kk for kk in ("q", "k", "v", "x", "idx", "cos", "sin") if kk in op]
+        return [(k, [op["out"]] + [op[kk] for kk in keys], {})]
+    return [(k, [], {})]
+
+
+def make_segment_fn(seg, ctx):
+    """Build the fn() the GraphCoordinator records (IcSegment: warmup -> start_graph_recording -> fn -> stop).
+
+    ctx.buf(name)     -> handle exposing ``._u`` (the raw ic tensor) for SSA names, weights and statics
+    ctx.C             -> infinicore.lib._infinicore (pybind)
+    ctx.face(name)    -> callable for face ops / ar: fn(out, *args) over handles
+    Views are materialised once by ctx.view(kind, out, args) at bind time (fixed addresses).
+    """
+    C = ctx.C
+    plan = []
+    for op in seg["ops"]:
+        for call, args, attrs in op_calls(op):
+            plan.append((call, args, attrs))
+
+    def fn():
+        for call, args, attrs in plan:
+            h = [ctx.buf(a) for a in args]
+            if call == "C.rms_norm_":
+                C.rms_norm_(h[0]._u, h[1]._u, h[2]._u, attrs["eps"])
+            elif call == "C.matmul_":
+                C.matmul_(h[0]._u, h[1]._u, h[2]._u, attrs["alpha"])
+            elif call == "C.silu_and_mul_":
+                C.silu_and_mul_(h[0]._u, h[1]._u)
+            elif call in ("C.add_", "C.mul_"):
+                getattr(C, call[2:])(h[0]._u, h[1]._u, h[2]._u)
+            elif call == "C.embedding_":
+                C.embedding_(h[0]._u, h[1]._u, h[2]._u)
+            elif call.startswith("face.") or call == "face.ar":
+                ctx.face(call)(args, h, attrs)
+            # views: fixed addresses bound at ctx.view time; nothing to do at replay-record
+    fn.calls = plan
+    return fn
+
+
+NATIVE_ATTENTION_KINDS = {"gqa"}                 # faces upstream's AttentionLayer/rope factory serve
+NATIVE_FFN_KINDS = {"dense", "moe_softmax"}      # layers::MLP / Qwen3MoeSparseMoeBlock class families
+
+
+def native_spec(lp):
+    """The upstream-main (infinitensor/infinilm @ a9bb255) instantiation of the plan in the
+    generic templates' vocabulary — what a data-driven PlanModel's constructor needs besides
+    the checkpoint: per-layer attention/FFN kinds, fused-weight declarations (the templates'
+    Weight(num_shards) metadata), construction metadata (the full config), and a fail-closed
+    list of faces outside the vocabulary (the NI decline at construction)."""
+    cfg = dict(lp["config"])
+    # transformers 5 nests rope under ``rope_parameters``; upstream's RoPE factory reads the flat keys
+    rp = cfg.get("rope_parameters")
+    if isinstance(rp, dict):
+        for k, v in rp.items():
+            cfg.setdefault(k, v)
+    if cfg.get("num_local_experts") is not None:
+        cfg.setdefault("num_experts", cfg["num_local_experts"])     # transformers 5 name -> upstream/vLLM name
+    layers, unsupported = {}, set()
+    for s in segments(lp):
+        li = s["layer"]
+        if li is None:
+            continue
+        kinds = [o["kind"] for o in s["ops"]]
+        rec = layers.setdefault(li, {})
+        if s["name"].startswith("segA"):
+            rec["attention"] = {"kind": "gqa" if "face.attn_kv" in kinds else "UNSUPPORTED",
+                                "fused_qkv": "narrow" in kinds,
+                                "qk_norm": kinds.count("rms_norm") >= 3,
+                                "kv_write": "face.kv_write" in kinds,
+                                "o_proj": next((o["shard"] for o in s["ops"] if o["kind"] == "matmul"), None),
+                                "ar": kinds.count("ar")}
+            if rec["attention"]["kind"] not in NATIVE_ATTENTION_KINDS:
+                unsupported.add("attention:" + rec["attention"]["kind"])
+        else:
+            if "face.moe" in kinds:
+                fm = next(o for o in s["ops"] if o["kind"] == "face.moe")
+                shapes = {v["key"]: v["shape"] for v in lp["weights"].values()}
+                gu = next((shapes[k] for k in fm["keys"] if k.endswith("gate_up_proj.weight") or k.endswith("gate_up_proj")), None)
+                rec["ffn"] = {"kind": "moe_softmax", "num_experts": gu[0] if gu else None,
+                              "moe_intermediate_size": (gu[1] // 2) if gu else None,
+                              "gate": "replicated", "ar": kinds.count("ar")}
+                cfg.setdefault("num_experts", rec["ffn"]["num_experts"])
+                cfg.setdefault("moe_intermediate_size", rec["ffn"]["moe_intermediate_size"])
+            elif "silu_and_mul" in kinds:
+                rec["ffn"] = {"kind": "dense",
+                              "fused_gate_up": any(o["kind"] == "matmul" and o.get("derived") for o in s["ops"]),
+                              "down_proj": next((o["shard"] for o in s["ops"] if o["kind"] == "matmul" and not o.get("derived")), None),
+                              "ar": kinds.count("ar")}
+            else:
+                rec["ffn"] = {"kind": "UNSUPPORTED"}
+            if rec["ffn"]["kind"] not in NATIVE_FFN_KINDS:
+                unsupported.add("ffn:" + rec["ffn"]["kind"])
+    required = ("hidden_size", "vocab_size", "num_hidden_layers", "head_dim", "num_attention_heads",
+                "num_key_value_heads", "intermediate_size", "max_position_embeddings")
+    missing = [k for k in required if not cfg.get(k)]
+    kinds = sorted({v["ffn"]["kind"] for v in layers.values() if "ffn" in v})
+    return {"model_type": "ir_model", "plan_sha256": lp["sha256"],
+            "template": "TextCausalLM<TextModel<TextDecoderLayer<PlanAttention, PlanFFN>, true>>",
+            "config": cfg, "num_layers": len(layers),
+            "layer_kinds": {"attention": sorted({v["attention"]["kind"] for v in layers.values() if "attention" in v}),
+                            "ffn": kinds},
+            "layers": {str(k): layers[k] for k in sorted(layers)},
+            "fused_weights": sorted(lp["derived"]), "unsupported": sorted(unsupported), "missing_config": missing,
+            "supported": not unsupported and not missing and bool(layers)}
+
+
+def summarize(lp, segs=None, w=None, b=None):
+    lc = lowered_census(lp)
+    out = {"sha256": lp["sha256"][:16], "raw_nodes": None, "lowered": lc,
+           "segments": [(s["name"], len(s["ops"])) for s in (segs or segments(lp))],
+           "derived_weights": {k: [p.split(".")[-2] for p in v["parts"]] for k, v in lp["derived"].items()},
+           "n_derived": len(lp["derived"]), "n_buffers": b["n_buffers"] if b else None}
+    return out
