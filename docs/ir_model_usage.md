@@ -21,6 +21,7 @@ Contents: [1. What IrModel is](#1-what-irmodel-is) ·
 [7. Not-implemented reporting contract](#7-not-implemented-reporting-contract-milestone-m17-§5b) ·
 [8. Parity / serving verification](#8-parity--serving-verification-recipes) ·
 [9. Programmatic plan check](#9-programmatic-plan-check) ·
+[10. Performance parity](#10-performance-parity) ·
 [Appendix: coming from vLLM](#appendix-coming-from-vllm)
 
 ## 1. What IrModel is
@@ -397,6 +398,89 @@ plan_sha256=47fd076145b78960e1458e9054915eb2254862618183941f7d0a61d18e87d2fa
 
 (any assertion failing means the artifact is not servable; the build-time
 `native_supported=True` of §2 must agree with this check before serving).
+
+## 10. Performance parity
+
+**What to expect.** IrModel executes the same native kernels as the stock
+family on the same device with the same weights, so **performance parity is
+the expected outcome, not a claim to prove**. The ±5 % serving band exists to
+catch **flag divergence** — e.g. a fused-qk-norm flag flipping between legs —
+not to measure speed. At TP1 the parity is stronger: **bitwise** (see below).
+Larger observed spreads on MoE checkpoints are decode noise of the MoE kernels
+themselves (they span legs), not IrModel overhead.
+
+### Fresh measured example (2026-12-21, Qwen3-8B, TP4 paged+graph)
+
+Driver: `m3_8b_serving_observe.sh` in the milestone worktree
+(`$W3/m3_8b_serving_observe.sh`; derived from the 32B driver of record
+`m3_serving_observe.sh` with MODEL_NATIVE → `/private/zenghua/Qwen3-8B`,
+the staged dir and plan repointed to 8B). One invocation = one observe:
+preflight → server (leg-specific env) → 10 req / 0 err / 1280 tok sanity
+probe → `##autohelix[<leg>_decode_ms_tok=p50]` → teardown. Sequential legs,
+TP4 `--enable-paged-attn --enable-graph --block-size 256 --num-blocks 2048`,
+gsm8k200 dataset:
+
+```bash
+bash $W3/m3_8b_serving_observe.sh native 1   # native leg, port 8833
+bash $W3/m3_8b_serving_observe.sh ir 1       # IrModel leg, port 8831 (staged config shape)
+```
+
+Real outputs (fresh run, 2026-12-21 23:35–23:39 pod time):
+
+```text
+# native leg
+diag_served_model=Qwen3-8B
+diag_requests=10
+diag_errors=0
+diag_total_tokens=1280
+##autohelix[native_decode_ms_tok=15.1259]
+
+# ir leg (provenance line confirmed in the server log before probing:
+# [infinilm::ir_model] plan=…/Qwen3-8B.decode.static.plan.json … unsupported=[])
+diag_served_model=model-irmodel-8b-staged
+diag_requests=10
+diag_errors=0
+diag_total_tokens=1280
+##autohelix[ir_decode_ms_tok=15.3421]
+```
+
+Delta vs native: **15.3421 vs 15.1259 ms/tok = +1.43 %** — inside the ±5 %
+band, same kernels ⇒ parity expected; the band is a flag-divergence detector,
+not a perf claim. Both probes passed the sanity gate (10 requests / 0 errors
+/ 1280 tokens).
+
+### Milestones of record (recorded data, not re-measured here)
+
+From the certified ledgers and `STATE.md` of the M17 campaign
+(`dec-m1/ledger-m*.jsonl`, `dec-m1/baseline-m*.json`, cited as recorded):
+
+| checkpoint | leg | 3 observes (ms/tok p50) | verdict |
+|---|---|---|---|
+| Qwen3-8B TP4 (IR-M1) | native pin | 15.1169 / 15.3914 / 15.3171 | pinned baseline (tol 5 %) |
+| | IrModel (staged config) | 15.2107 / 15.1747 / 15.3229 | in band, zero flag divergence |
+| | A/B override | 15.1716 / 15.2015 / 15.4082 | in band |
+| Qwen3-30B-A3B TP4 (IR-M2, MoE) | native pin | 73.81 / 49.35 / 66.70 | pinned baseline |
+| | IrModel | 61.19 / 62.95 / 60.95 | in band; MoE decode noise spans 49–74 across all legs |
+| Qwen3-32B TP4 (IR-M3b) | native pin | 32.53 / 32.39 / 32.32 | pinned baseline (median 32.39) |
+| | IrModel | 32.41 / 32.47 / 32.36 | in band, no divergence |
+| Qwen3-235B-A22B | — | GPU/serving legs skipped — recorded deviation (memory-infeasible on this pod) | CPU TP1 bitwise only |
+
+**Baseline-pinning methodology** (the repeatable part): each milestone pins a
+native baseline (autohelix baseline JSON with the stored goal and a ±5 %
+`tolerance_pct`) and compares each IrModel observe against it; every observe
+traces through the driver above, and a divergence beyond tolerance fails the
+gate instead of being explained away. The driver script
+(`m3_8b_serving_observe.sh` / `m3_serving_observe.sh`) is the tool of record.
+
+### Bitwise evidence at TP1
+
+Parity is **bitwise at TP1** on the same kernels — recorded G2 sha equalities:
+Qwen3-0.6B GPU TP1 `f63c6bcb…`, Qwen3-30B-A3B CPU TP1 fp32 `6deb8766…` and
+GPU TP1 bf16 `ef95be9d…`, Qwen3-32B CPU `4b8675b2…` + GPU `8b95f709…`,
+Qwen3-235B-A22B CPU TP1 bf16 `079ccd65…` (all == the native family, per
+STATE.md). The serving band exists to catch flag divergence — a fused flag
+flipping shows up as a tiny systematic logits change that bitwise-equality at
+TP4 reduction order would not isolate — not to measure speed.
 
 ## Appendix: coming from vLLM
 
