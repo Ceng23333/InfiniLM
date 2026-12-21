@@ -48,8 +48,12 @@ RAW_BRIDGE = {"pow": "rsqrt", "mean": "rsqrt", "rsqrt": "rsqrt", "cat": "cat", "
               "sin": "rope", "arange": "arange", "zeros": "full", "full_like": "full", "new_ones": "full",
               "ones": "full", "empty_like": "full", "le": "mask", "lt": "mask", "ge": "mask", "eq": "mask",
               "ne": "mask", "__and__": "mask", "index": "gather", "pad": "cat", "sub": "add", "cumsum": "arange",
-              "diff": "arange", "min": "min", "max": "min", "where": "mask", "to": "cast"}
+              "diff": "arange", "min": "min", "max": "min", "where": "mask", "to": "cast",
+              "rms_norm": "rms_norm", "index_select": "gather", "empty": "full", "long": "cast"}
 RAW_FACE = {"scaled_dot_product_attention": "face.attn_kv",
+            "unified_attention_with_output": "face.attn_kv",                    # vllm:: (Source B)
+            "unified_kv_cache_update": "face.kv_write",                         # vllm:: (Source B)
+            "fused_add_rms_norm": "add+rms_norm",                               # vllm_ir:: (Source B)
             "grouped_mm_fallback": "face.moe",                                   # transformers::grouped_mm_fallback
             "moe_forward": "face.moe", "unified_moe": "face.moe",                 # vllm::moe_forward (Source B)
             "fused_moe_routed": "face.moe", "fused_experts": "face.moe"}          # infinilm::fused_moe_routed
@@ -107,7 +111,8 @@ def base_op(op):
     """'aten.add.Tensor' / 'aten::linear.default' / 'method:to' -> 'add' / 'linear' / 'to'."""
     name = op.split("::")[-1].replace("method:", "")
     parts = name.split(".")
-    if len(parts) >= 2 and parts[0] in ("aten", "prims", "torch", "transformers", "vllm", "infinilm", "infinitorch"):
+    if len(parts) >= 2 and parts[0] in ("aten", "prims", "torch", "transformers", "vllm", "vllm_ir",
+                                        "infinilm", "infinitorch"):
         return parts[1]
     return parts[0]
 
@@ -345,6 +350,240 @@ def lower(plan, tp_table=DEFAULT_TP_TABLE, fuse_qkv=True, fuse_gateup=True):
                 own({"kind": "rms_norm", "anchor": m["out"], "out": m["out"], "x": m["x"], "key": m["w"],
                      "eps": m["eps"], "layer": layer_of(m["w"]), "shard": "replicated",
                      "shape": m["shape"], "dtype": m["dtype"], "folded": m["folded"]})
+    # ---- SB: Source-B (vllm) passes — the W0 census deltas lowered 1:1 to the Source-A faces.
+    #      Gated on provenance source=vllm; every pattern is specific to the vllm graph shape,
+    #      so these no-op on Source A artifacts.
+    if plan["provenance"].get("source") == "vllm":
+        cfgc = plan["config"]
+        _hd = cfgc.get("head_dim") or cfgc["hidden_size"] // cfgc["num_attention_heads"]
+        _qw, _kvw = cfgc["num_attention_heads"] * _hd, cfgc["num_key_value_heads"] * _hd
+        _inter = cfgc["intermediate_size"]
+        # SB0: vllm_ir.rms_norm -> native rms_norm (direct op; replaces Source A's pow/mean/rsqrt bridge)
+        for rid in g.order:
+            n = g.nodes[rid]
+            if n["op"] == "vllm_ir.rms_norm":
+                wk = g.wkey(n["args"][1])
+                own({"kind": "rms_norm", "anchor": rid, "out": rid, "x": g.resolve(n["args"][0]), "key": wk,
+                     "eps": const(n["args"][2]), "layer": layer_of(wk), "shard": "replicated",
+                     "shape": n["shape"], "dtype": n["dtype"], "folded": []})
+        # SB1: fused_add_rms_norm.maybe_inplace(x, residual, w, eps) -> add + rms_norm pair.
+        #      out0 = rms(residual+x), out1 = residual+x (the running residual).
+        for rid in g.order:
+            n = g.nodes[rid]
+            if n["op"] != "vllm_ir.fused_add_rms_norm":
+                continue
+            x, res = g.resolve(n["args"][0]), g.resolve(n["args"][1])
+            wk = g.wkey(n["args"][2])
+            eps = const(n["args"][3])
+            g0 = g1 = None
+            for u in g.users.get(rid, []):
+                un = g.nodes[u]
+                if un["op"] == "<built-in function getitem>":
+                    if const(un["args"][1]) == 0:
+                        g0 = u
+                    else:
+                        g1 = u
+            if g1 is not None:
+                own({"kind": "add", "anchor": rid, "out": g1, "args": [x, res], "key": None, "layer": None,
+                     "shape": g.nodes[g1]["shape"], "dtype": g.nodes[g1]["dtype"], "folded": []})
+                add_out = g1
+            else:
+                add_out = rid + "_res"                 # residual out DCE'd by dynamo; fresh SSA name
+                own({"kind": "add", "anchor": rid, "out": add_out, "args": [x, res], "key": None, "layer": None,
+                     "shape": g.nodes[g0]["shape"], "dtype": g.nodes[g0]["dtype"], "folded": [],
+                     "alias_out": False})
+            own({"kind": "rms_norm", "anchor": rid, "out": g0, "x": add_out, "key": wk, "eps": eps,
+                 "layer": layer_of(wk), "shard": "replicated", "shape": g.nodes[g0]["shape"],
+                 "dtype": g.nodes[g0]["dtype"], "folded": [rid]})
+        # SB2: rope — cos/sin leaves descend from index_select(cos_sin_cache, 0, positions).
+        def _leaf(rid):
+            cur = g.resolve(rid)
+            while True:
+                u = g.only_user(cur)
+                if not u or u in g.consumed:
+                    return cur
+                un = g.node(u)
+                if g.op(u) in ("to", "unsqueeze") or (g.op(u) == "mul" and any(ref_kind(a) == "c" and const(a) == 1.0 for a in un["args"])):
+                    cur = u
+                else:
+                    return cur
+        def _down(rid):
+            cur = rid
+            while True:
+                nn = g.node(cur)
+                if nn and base_op(nn["op"]) in ("to", "unsqueeze") and nn["args"]:
+                    cur = g.resolve(nn["args"][0])
+                else:
+                    return cur
+        sels = [rid for rid in g.order if g.nodes[rid]["op"] == "method:index_select"]
+        pairs = []
+        for s in sels:
+            chunk = next((u for u in g.users.get(s, []) if g.nodes[u]["op"] == "method:chunk"), None)
+            c0 = s0 = None
+            for u in g.users.get(chunk, []):
+                un = g.nodes[u]
+                if un["op"] == "<built-in function getitem>":
+                    if const(un["args"][1]) == 0:
+                        c0 = u
+                    else:
+                        s0 = u
+            pairs.append((_leaf(c0), _leaf(s0)))
+        if pairs:
+            cos0, sin0 = pairs[0]
+            all_leaves = {c for p in pairs for c in p}
+            folded = set()
+            for c, s in pairs:
+                folded.update(_ancestors_consumable(g, c, stop=set(g.consumed)))
+                folded.update(_ancestors_consumable(g, s, stop=set(g.consumed)))
+            own({"kind": "face.rope_table", "anchor": cos0, "out": cos0, "out2": sin0, "cos": cos0,
+                 "sin": sin0, "layer": None, "shape": g.node(cos0)["shape"], "dtype": g.node(cos0)["dtype"],
+                 "folded": sorted(folded - {cos0, sin0})})
+            for rid in g.order:
+                n = g.nodes[rid]
+                if n["op"] != "aten.sub" or rid in g.consumed:
+                    continue
+                ma, mb = g.node(g.resolve(n["args"][0])), g.node(g.resolve(n["args"][1]))
+                if not ma or not mb or base_op(ma["op"]) != "mul" or base_op(mb["op"]) != "mul":
+                    continue
+                def split_mul(m):
+                    a, b = g.resolve(m["args"][0]), g.resolve(m["args"][1])
+                    da, db = _down(a), _down(b)
+                    if da in all_leaves:
+                        return b
+                    if db in all_leaves:
+                        return a
+                    return None
+                x1, x2 = split_mul(ma), split_mul(mb)
+                if x1 is None or x2 is None:
+                    continue
+                muls_x1 = [u for u in g.users.get(x1, []) if base_op(g.node(u)["op"]) == "mul" and u != g.resolve(n["args"][0])]
+                if len(muls_x1) != 1:
+                    continue
+                o2 = g.only_user(muls_x1[0])
+                if o2 is None or g.node(o2)["op"] != "aten.add":
+                    continue
+                cat = g.only_user(rid)
+                if cat is None or g.node(cat)["op"] != "aten.cat" \
+                        or g.resolve(o2) not in list(_node_refs(g.node(cat)["args"])):
+                    continue
+                rot = g.resolve(g.nodes[x1]["args"][0])      # aten.chunk(q_rot, 2)
+                x = g.resolve(g.node(rot)["args"][0])        # getitem(query, (..., slice))
+                xg = g.node(x)
+                if xg is not None and xg["op"] == "<built-in function getitem" + ">" and isinstance(xg["args"][1], list):
+                    x = g.resolve(xg["args"][0])             # the pre-rope tensor
+                chain, c = [], cat
+                while True:
+                    chain.append(c)
+                    u = g.only_user(c)
+                    if u and g.node(u)["op"] in ("aten.cat", "method:reshape", "method:to"):
+                        c = u
+                    else:
+                        break
+                out = next((nn for nn in reversed(chain) if g.node(nn)["shape"] == g.node(x)["shape"]), chain[-1])
+                folded = set(_ancestors_consumable(g, cat, stop={x} | all_leaves)) | (set(chain) - {out})
+                folded.discard(out)
+                own({"kind": "face.rope", "anchor": rid, "out": out, "x": x, "cos": cos0, "sin": sin0,
+                     "layer": None, "shape": g.node(out)["shape"], "dtype": g.node(out)["dtype"],
+                     "folded": sorted(folded)})
+        # SB3: fused qkv linear (vllm qkv_proj) -> Source-A QKV recipe (derived concat + narrows)
+        for rid in g.order:
+            n = g.nodes[rid]
+            if rid in g.consumed or n["op"] != "aten.linear":
+                continue
+            key = g.wkey(n["args"][1]) or ""
+            li = layer_of(key)
+            if li is None:
+                continue
+            if key.endswith("self_attn.q_proj.weight"):
+                split = next((u for u in g.users.get(rid, []) if g.nodes[u]["op"] == "method:split"), None)
+                if split is None:
+                    continue
+                gets = {}
+                for u in g.users.get(split, []):
+                    un = g.nodes[u]
+                    if un["op"] == "<built-in function getitem>":
+                        gets[const(un["args"][1])] = u
+                if set(gets) != {0, 1, 2}:
+                    continue
+                widths = [_qw, _kvw, _kvw]
+                name = f"W_qkv_L{li}"
+                derived[name] = {"parts": [f"layers.{li}.self_attn.{p}_proj.weight" for p in ("q", "k", "v")],
+                                 "dim": 0, "per_rank": True, "kind": "col_local", "widths": widths}
+                full = list(n["shape"][:-1]) + [sum(widths)]
+                own({"kind": "matmul", "anchor": rid, "out": rid, "x": g.resolve(n["args"][0]), "w": n["args"][1],
+                     "key": key, "derived": name, "shard": "col_local", "shard_dim": 0, "layer": li,
+                     "shape": full, "dtype": n["dtype"], "folded": [split]})
+                off = 0
+                for idx, wdt in enumerate(widths):
+                    own({"kind": "narrow", "anchor": rid, "out": gets[idx], "x": rid, "dim": len(full) - 1,
+                         "start": off, "len": wdt, "layer": li, "shape": g.nodes[gets[idx]]["shape"],
+                         "dtype": g.nodes[gets[idx]]["dtype"], "folded": []})
+                    off += wdt
+            elif key.endswith("mlp.gate_proj.weight"):
+                gets = [u for u in g.users.get(rid, []) if g.nodes[u]["op"] == "<built-in function getitem>"]
+                if len(gets) != 2:
+                    continue
+                def _slice_of(u):
+                    sl = g.nodes[u]["args"][1]
+                    return str(const(sl)) if isinstance(sl, str) and sl.startswith("c:") else str(sl)
+                gate_get = next((u for u in gets if "slice(None" in _slice_of(u)), None)
+                if gate_get is None:
+                    continue
+                sil = next((u for u in g.users.get(gate_get, []) if g.op(u) == "silu"), None)
+                mul = next((u for u in g.users.get(sil, []) if g.op(u) == "mul"), None) if sil else None
+                down = g.only_user(mul) if mul else None
+                if not (sil and mul and down and g.node(down)["op"] == "aten.linear"):
+                    continue
+                up_get = next(u for u in gets if u != gate_get)
+                name = f"W_gateup_L{li}"
+                derived[name] = {"parts": [key, f"layers.{li}.mlp.up_proj.weight"], "dim": 0, "per_rank": True,
+                                 "kind": "col", "widths": [_inter, _inter]}
+                kind, dim = shard_of(key)
+                own({"kind": "matmul", "anchor": rid, "out": rid, "x": g.resolve(n["args"][0]), "w": n["args"][1],
+                     "key": key, "derived": name, "shard": kind, "shard_dim": dim, "layer": li,
+                     "shape": list(n["shape"][:-1]) + [2 * _inter], "dtype": n["dtype"],
+                     "folded": [gate_get, sil, up_get]})
+                own({"kind": "silu_and_mul", "anchor": rid, "out": mul, "x": rid, "layer": li,
+                     "shape": list(n["shape"][:-1]) + [_inter], "dtype": n["dtype"], "folded": []})
+                dk = g.wkey(g.node(down)["args"][1])
+                own({"kind": "matmul", "anchor": rid, "out": down, "x": mul, "w": g.node(down)["args"][1],
+                     "key": dk, "shard": shard_of(dk)[0], "shard_dim": shard_of(dk)[1], "layer": li,
+                     "shape": g.node(down)["shape"], "dtype": g.node(down)["dtype"], "folded": []})
+                if shard_of(dk)[0] == "row":
+                    own({"kind": "ar", "anchor": rid, "out": down + "_ar", "x": down, "layer": li,
+                         "shape": g.node(down)["shape"], "dtype": g.node(down)["dtype"], "folded": [],
+                         "alias_out": False})
+                    g.alias[down] = down + "_ar"
+        # SB4: vllm unified attention + kv update -> face.kv_write + face.attn_kv
+        def _back(rid):
+            """Step back through unconsumed views to the face's operand (rope out / narrow out)."""
+            cur = g.resolve(rid)
+            while True:
+                n = g.node(cur)
+                if n is None or cur in g.consumed or base_op(n["op"]) not in RAW_VIEW or not n["args"]:
+                    return cur
+                cur = g.resolve(n["args"][0])
+        for rid in g.order:
+            n = g.nodes[rid]
+            if n["op"] == "vllm.unified_kv_cache_update":
+                own({"kind": "face.kv_write", "anchor": rid, "out": rid + "_kv", "k": _back(n["args"][0]),
+                     "v": _back(n["args"][1]), "idx": "in:cache_position", "layer": None, "shape": None,
+                     "dtype": None, "folded": [], "alias_out": False})
+            elif n["op"] == "vllm.unified_attention_with_output":
+                outv = g.resolve(n["args"][3])
+                folded = {outv, rid}
+                folded.update(_ancestors_consumable(g, outv, stop=set(g.consumed)))
+                for a in (n["args"][0], n["args"][1], n["args"][2]):
+                    ar = g.resolve(a)
+                    folded.add(ar)
+                    folded.update(_ancestors_consumable(g, ar, stop=set(g.consumed) | {outv}))
+                for v_ in n.get("attrs", {}).values():
+                    if isinstance(v_, str) and v_ in g.nodes:
+                        folded.add(g.resolve(v_))
+                own({"kind": "face.attn_kv", "anchor": rid, "out": outv, "q": _back(n["args"][0]),
+                     "k": _back(n["args"][1]), "v": _back(n["args"][2]), "layer": None,
+                     "shape": g.node(outv)["shape"], "dtype": g.node(outv)["dtype"], "folded": sorted(folded)})
+
     # ---- A2: RoPE (anchor = q*cos + rh(q)*sin) and the rope table (anchor = cos) ---------
     def leaf(rid):
         """cos/sin leaf = the node the rope muls consume: follow single-user to/unsqueeze and

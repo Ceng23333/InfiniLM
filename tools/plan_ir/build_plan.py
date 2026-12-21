@@ -18,6 +18,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import time
 
 import torch
@@ -50,6 +51,345 @@ def _name_from_param(name):
     return "p_" + name.replace(".", "_")
 
 
+# ---------------------------------------------------------------------------------------
+# Source B: vLLM-registered model -> torch._dynamo export -> Plan IR (W1, M17-IR-M4b)
+# Recipe from FINDINGS-W0-vllm-census-20261222.md §1/§2/§8: ModelRegistry construction on
+# CPU with CompilationMode.NONE, gloo world, set_current_vllm_config; capture via
+# torch._dynamo.export with input_ids/position_ids as positional tensors.
+# ---------------------------------------------------------------------------------------
+_VLLM_WEIGHT_TOKENS = ("embed_tokens", "input_layernorm", "post_attention_layernorm",
+                       "qkv_proj", "gate_up_proj", "down_proj", "o_proj", "rotary_emb",
+                       "cos_sin_cache", "self_attn", "mlp", "layers", "norm", "lm_head",
+                       "q_norm", "k_norm", "attn")
+
+
+def _decode_vllm_attr(target):
+    """Dynamo mangles get_attr targets, e.g. G__model___model_layers_0_self_attn_qkv_proj_weight
+    -> model.layers.0.self_attn.qkv_proj.weight (the leading ``model.`` body prefix is
+    stripped to match Source A's decoder-body-relative keys)."""
+    t = target
+    for p in ("__model___model_",):
+        if re.match(r"^[A-Z]__model___model_", t):
+            t = t[1 + len(p):]
+            break
+    else:
+        return None
+    out, i = [], 0
+    while i < len(t):
+        for tok in _VLLM_WEIGHT_TOKENS:            # greedy multi-word tokens first
+            if t[i:].startswith(tok):
+                out.append(tok)
+                i += len(tok)
+                if i < len(t) and t[i] == "_":
+                    i += 1
+                    out.append(".")
+                break
+        else:
+            j = i
+            while j < len(t) and t[j] != "_":
+                j += 1
+            out.append(t[i:j])                     # numeric index
+            i = j
+            if i < len(t) and t[i] == "_":
+                i += 1
+                out.append(".")
+    return "".join(out)
+
+
+def _canonical_op(n):
+    """Normalize a call target to the plan-IR op string (Source A carries aten.* names)."""
+    t = n.target
+    if n.op == "call_method":
+        return "method:" + str(t)
+    if isinstance(t, str):
+        if ".vllm_ir." in t:
+            return "vllm_ir." + t.split(".vllm_ir.")[1].split(".")[0]
+        if ".vllm." in t:
+            return "vllm." + t.split(".vllm.")[1].split(".")[0]
+        return t
+    ns = getattr(t, "namespace", None)
+    nm = getattr(t, "__name__", None) or str(t)
+    if ns == "vllm_ir":
+        return "vllm_ir." + nm.split(".")[0]
+    if ns == "vllm":
+        return "vllm." + nm.split(".")[0]
+    if ns in ("aten", "prims", "transformers"):
+        return f"{ns}.{nm}"
+    return {"linear": "aten.linear", "embedding": "aten.embedding", "silu": "aten.silu",
+            "chunk": "aten.chunk", "cat": "aten.cat", "mul": "aten.mul", "sub": "aten.sub",
+            "add": "aten.add", "empty": "aten.empty", "getitem": "<built-in function getitem>",
+            "_get_data_attr": None,
+            "unified_attention_with_output": "vllm.unified_attention_with_output",
+            "unified_kv_cache_update": "vllm.unified_kv_cache_update",
+            }.get(nm, nm)
+
+
+def _val_int(v):
+    if isinstance(v, (int,)) and not isinstance(v, bool):
+        return v
+    if isinstance(v, (tuple, list)) and v and all(isinstance(e, int) for e in v):
+        return list(v)
+    if v is not None and hasattr(v, "__index__"):
+        return int(v)
+    return None
+
+
+def build_vllm_plan(a):
+    import time as _t
+    import sys as _s
+    t0 = _t.time()
+    model_dir = os.path.abspath(a.model)
+    with open(os.path.join(model_dir, "config.json")) as fh:
+        cfg = json.load(fh)
+    arch = (cfg.get("architectures") or ["Qwen3ForCausalLM"])[0]
+
+    from vllm.config import ModelConfig, VllmConfig, set_current_vllm_config
+    from vllm.config.compilation import CompilationMode
+    from vllm.model_executor.models import ModelRegistry
+    from vllm.distributed.parallel_state import init_distributed_environment, initialize_model_parallel
+    from vllm.forward_context import set_forward_context
+
+    init_distributed_environment(world_size=1, rank=0, local_rank=0,
+                                 distributed_init_method="env://", backend="gloo")
+    mc = ModelConfig(model=model_dir, tokenizer=model_dir, max_model_len=64, dtype="float32")
+    vc = VllmConfig(model_config=mc)
+    vc.compilation_config.mode = CompilationMode.NONE        # critical: capture ourselves
+    with set_current_vllm_config(vc):
+        initialize_model_parallel(1, 1)
+        cls, _ = ModelRegistry.resolve_model_cls(arch, mc)
+        model = cls(vllm_config=vc, prefix="")
+    model.to(torch.bfloat16).eval()   # construction dtype is fp32; the artifact dtype follows the checkpoint
+
+    hidden = cfg["hidden_size"]
+    hd = cfg.get("head_dim") or hidden // cfg["num_attention_heads"]
+    q_w = cfg["num_attention_heads"] * hd
+    kv_w = cfg["num_key_value_heads"] * hd
+    inter = cfg["intermediate_size"]
+    L = cfg["num_hidden_layers"]
+    B, past = 1, 8
+
+    ids = torch.randint(0, cfg["vocab_size"], (B, B))
+    pos = torch.arange(past, past + B).unsqueeze(0)
+
+    def run(input_ids, position_ids):
+        with set_forward_context(None, vc):
+            return model(input_ids=input_ids, positions=position_ids.flatten())
+
+    torch._dynamo.reset()
+    ep = torch._dynamo.export(run)(ids, pos)
+    export_s = _t.time() - t0
+    graph = ep.graph_module.graph
+
+    # ---- weight decode: get_attr tensors -> decoder-body-relative state-dict keys --------
+    sd = {k: v for k, v in model.state_dict().items() if isinstance(v, torch.Tensor)}
+    by_store = {}
+    for k, v in sd.items():
+        by_store.setdefault((v.data_ptr(), tuple(v.shape)), []).append(k)
+    attr_key, attr_node = {}, {}
+    for n in graph.nodes:
+        if n.op != "get_attr":
+            continue
+        t = getattr(ep.graph_module, n.target)
+        if not isinstance(t, torch.Tensor):
+            continue
+        decoded = _decode_vllm_attr(n.target)
+        hits = by_store.get((t.data_ptr(), tuple(t.shape)), [])
+        if hits:                       # identity match is authoritative (tied lm_head -> embed)
+            cand = sorted(k for k in hits if not k.endswith("lm_head.weight"))
+            key = cand[0] if cand else hits[0]
+        else:                          # non-persistent buffer (cos_sin_cache): not a weight
+            attr_node[n] = "c:" + json.dumps({"attr": decoded})
+            continue
+        if not key.startswith("model."):
+            raise SystemExit(f"## unexpected state-dict key {key}")
+        key = key[len("model."):]
+        if key.endswith("lm_head.weight"):
+            continue                   # tied to embed_tokens; the engine serves face.logits natively
+        if decoded != key:
+            raise SystemExit(f"## decode mismatch {n.target}: {decoded} != {key}")
+        attr_key[n] = key
+
+    def expand_fused(key):
+        """vllm fused weight -> the Source-A fused-tensor parts (HF checkpoint keys + widths)."""
+        li = int(key.split(".")[1])
+        if "qkv_proj" in key:
+            return [(f"layers.{li}.self_attn.{n}.weight", w)
+                    for n, w in (("q_proj", q_w), ("k_proj", kv_w), ("v_proj", kv_w))]
+        return [(f"layers.{li}.mlp.{n}.weight", w)
+                for n, w in (("gate_proj", inter), ("up_proj", inter))]
+
+    weights, ph_key, fused_split = {}, {}, {}
+    def add_weight(name, key, shape):
+        weights[name] = {"key": key, "shape": list(shape), "dtype": "bfloat16", "kind": "param"}
+
+    for n, key in attr_key.items():
+        if key.endswith("self_attn.qkv_proj.weight") or key.endswith("mlp.gate_up_proj.weight"):
+            parts = expand_fused(key)
+            fused_split[n] = parts
+            ph_key[n] = parts[0][0]    # the placeholder resolves to the primary part (q / gate)
+            for k, w in parts:
+                add_weight(_name_from_param(k), k, [w, hidden])
+        else:
+            ph_key[n] = key
+            add_weight(_name_from_param(key), key, tuple(getattr(ep.graph_module, n.target).shape))
+    excluded = sorted(k for k in sd
+                      if k[len("model."):] not in {w["key"] for w in weights.values()}
+                      and not k.endswith("lm_head.weight"))
+
+    # torch._dynamo.export emits a pre-dispatch graph WITHOUT fake-val metadata; erase the
+    # _get_data_attr capture artifacts in place, then propagate fake shapes/values with
+    # FakeTensorProp (the Source-A torch.export path carries them natively).
+    for n in list(graph.nodes):
+        if n.op == "call_function" and getattr(n.target, "__name__", None) == "_get_data_attr":
+            n.replace_all_uses_with(n.args[0])
+            graph.erase_node(n)
+    graph.lint()
+    ep.graph_module.recompile()
+    from torch.fx.passes.fake_tensor_prop import FakeTensorProp
+    from torch._subclasses.fake_tensor import FakeTensorMode, FakeTensor
+    with FakeTensorMode() as _fm:
+        for n in graph.nodes:
+            if n.op == "get_attr":
+                t = getattr(ep.graph_module, n.target)
+                if isinstance(t, torch.Tensor) and not isinstance(t, FakeTensor):
+                    setattr(ep.graph_module, n.target, _fm.from_tensor(t))
+        FakeTensorProp(ep.graph_module, _fm).propagate(_fm.from_tensor(ids), _fm.from_tensor(pos))
+
+    # ---- erasure map: capture artifacts replaced before emission ------------------------
+    erase = {}         # node -> ("node", n) | ("const", v)
+    for n in graph.nodes:
+        if n.op == "call_function" and _canonical_op(n) is None:          # _get_data_attr
+            erase[n] = ("node", n.args[0])
+        elif n.op == "call_method" and n.target == "long":
+            erase[n] = ("node", n.args[0])
+        elif n.op == "call_method" and n.target == "flatten" and \
+                any(isinstance(x, torch.fx.Node) and x.op == "placeholder" for x in n.args):
+            erase[n] = ("node", n.args[0])                                # positions flatten
+        elif n.op == "call_method" and n.target == "size":
+            v = _val_int(n.meta.get("val"))
+            if isinstance(v, list):
+                erase[n] = ("const", v)
+        elif n.op == "call_function" and str(getattr(n.target, "__name__", "")) == "getitem" \
+                and isinstance(n.args[0], torch.fx.Node) and n.args[0] in erase:
+            v = _val_int(n.meta.get("val"))
+            if isinstance(v, int):
+                erase[n] = ("const", v)
+
+    def subn(x):
+        while isinstance(x, torch.fx.Node) and x in erase:
+            v = erase[x]
+            if v[0] == "const":
+                return ("const", v[1])
+            x = v[1]
+        return x
+
+    # ---- step inputs: graph placeholders arg0/arg1 + synthesized cache faces -------------
+    inputs = [{"name": "input_ids", "shape": [1, B], "dtype": "int64"},
+              {"name": "position_ids", "shape": [1, B], "dtype": "int64"},
+              {"name": "cache_position", "shape": [B], "dtype": "int64"}]
+    ph_input = {}
+    ph_order = [n.target for n in graph.nodes if n.op == "placeholder"]
+    for nm, inp in zip(ph_order, ("input_ids", "position_ids")):
+        ph_input[nm] = inp
+    kv_heads = cfg["num_key_value_heads"]
+    for i in range(L):
+        inputs.append({"name": f"kv.{i}.k", "shape": [1, kv_heads, past + B, hd], "dtype": "bfloat16", "cache": True})
+        inputs.append({"name": f"kv.{i}.v", "shape": [1, kv_heads, past + B, hd], "dtype": "bfloat16", "cache": True})
+
+    def ref(x):
+        x = subn(x)
+        if isinstance(x, tuple) and len(x) == 2 and x[0] == "const":
+            return "c:" + json.dumps(x[1])
+        if isinstance(x, (list, tuple)):
+            return [ref(e) for e in x]
+        if isinstance(x, torch.fx.Node):
+            if x.op == "placeholder":
+                return "in:" + ph_input[x.target]
+            if x.op == "get_attr":
+                if x in ph_key:
+                    return "W:" + _name_from_param(ph_key[x])
+                return attr_node.get(x, "c:" + json.dumps({"attr": str(x.target)}))
+            return node_ids[x]
+        return _enc(x)
+
+    # ---- node emission -------------------------------------------------------------------
+    node_ids, nodes = {}, []
+    for n in graph.nodes:
+        if n.op in ("placeholder", "get_attr", "output"):
+            node_ids[n] = "out" if n.op == "output" else f"n{len(node_ids)}"
+            continue
+        if n in erase:
+            continue
+        if n.op in ("call_function", "call_method"):
+            shp, dt, st = _meta(n)
+            rid = f"n{len(node_ids)}"
+            node_ids[n] = rid
+            nodes.append({"id": rid, "op": _canonical_op(n),
+                          "args": [ref(x) for x in n.args if not isinstance(x, dict)],
+                          "attrs": {k: ref(v) for k, v in n.kwargs.items()},
+                          "shape": shp, "dtype": dt, "stride": st})
+        else:
+            node_ids[n] = f"n{len(node_ids)}"
+    out_node = [n for n in graph.nodes if n.op == "output"][0]
+    o0 = out_node.args[0]
+    outputs = [ref(x) if isinstance(x, torch.fx.Node) else None
+               for x in (o0 if isinstance(o0, (list, tuple)) else [o0])]
+
+    config = json.loads(json.dumps(cfg))
+    cfg_sha = hashlib.sha256(open(os.path.join(model_dir, "config.json"), "rb").read()).hexdigest()
+    plan = {
+        "schema": "infinitorch-plan-ir/0",
+        "provenance": {"model_dir": model_dir, "config_sha256": cfg_sha, "source": "vllm",
+                       "architectures": [arch],
+                       "vllm_capture": "torch._dynamo.export(run)(ids, pos); ModelRegistry construction "
+                       "on CPU with CompilationMode.NONE, gloo world 1, set_current_vllm_config "
+                       "(FINDINGS-W0-vllm-census-20261222 SS1/2/8)",
+                       "fused_weights_vllm": [k for k in (ph_key[n] for n in fused_split)],
+                       "excluded_state_dict_buffers": excluded,
+                       "note": "kv.{i}.{k,v}/cache_position are synthesized cache faces (vllm kv cache "
+                               "flows through the ForwardContext, not the graph); attn._{q,k,v,prob}_scale "
+                               "buffers map to engine defaults (zeros); lm_head is the engine face.logits "
+                               "(vllm graph returns hidden only)",
+                       "transformers": __import__("transformers").__version__,
+                       "torch": torch.__version__, "phase": a.phase, "cache": a.cache, "bucket": B,
+                       "past": past, "export_s": round(export_s, 2), "graphs": 1,
+                       "built": _t.strftime("%Y-%m-%dT%H:%M:%S%z")},
+        "config": config,
+        "inputs": inputs,
+        "weights": weights,
+        "nodes": nodes,
+        "outputs": outputs,
+    }
+    _s.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import plan_ir
+    plan["_sha256"] = hashlib.sha256(json.dumps(plan, sort_keys=True).encode()).hexdigest()
+    plan["provenance"]["plan_sha256"] = plan["_sha256"]
+    plan_ir.validate_raw(plan)
+    try:
+        lp = plan_ir.lower(plan)
+    except Exception:
+        with open(a.out + ".lowerfail.json", "w") as fh:
+            json.dump(plan, fh, indent=0)
+        raise
+    plan["lowered"] = plan_ir.summarize(lp)
+    plan["native"] = plan_ir.native_spec(lp)
+    if not plan["native"]["supported"]:
+        print("## NATIVE SPEC UNSUPPORTED:", plan["native"]["unsupported"], plan["native"]["missing_config"])
+    plan.pop("_sha256", None)
+    os.makedirs(os.path.dirname(os.path.abspath(a.out)), exist_ok=True)
+    with open(a.out, "w") as fh:
+        json.dump(plan, fh, indent=0)
+    if a.dump:
+        with open(a.dump, "w") as fh:
+            fh.write(f"# {len(nodes)} call nodes, {len(weights)} weights, {len(inputs)} inputs\n")
+            for nd in nodes:
+                fh.write(json.dumps(nd) + "\n")
+    print(f"## PLAN {a.out}: nodes={len(nodes)} weights={len(weights)} inputs={len(inputs)} "
+          f"export_s={export_s:.1f} erased={len(erase)}")
+    print("## ops:", sorted({n['op'].split('.')[0] for n in nodes}))
+    print(f"## lowered: nodes={plan['lowered']['lowered']['nodes']} segments={len(plan['lowered']['segments'])} "
+          f"native_supported={plan['native']['supported']} kinds={plan['native']['layer_kinds']}")
+
 def register_cache_pytree(cache_cls, rebuild, tag):
     from torch.utils._pytree import register_pytree_node, SequenceKey
 
@@ -79,6 +419,11 @@ def register_cache_pytree(cache_cls, rebuild, tag):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
+    ap.add_argument("--source", default="hf", choices=("hf", "vllm"),
+                    help="hf = torch.export of the transformers modeling file (Source A); "
+                         "vllm = torch._dynamo export of the vLLM-registered model (Source B)")
+    ap.add_argument("--vllm-config", default=None,
+                    help="config.json path/dir for the vLLM build (default: --model dir)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--phase", default="decode", choices=("decode", "prefill"))
     ap.add_argument("--cache", default="static", choices=("static", "dynamic", "none"))
@@ -86,6 +431,14 @@ def main():
     ap.add_argument("--layers", type=int, default=0, help="override num_hidden_layers (0 = checkpoint value)")
     ap.add_argument("--dump", default=None, help="write a readable graph listing here")
     a = ap.parse_args()
+
+    if a.source == "vllm":
+        if a.layers:
+            raise SystemExit("## --layers is not supported with --source vllm (build a trimmed config dir)")
+        if a.vllm_config:
+            a.model = a.vllm_config      # config-dir routing for the vLLM front-end
+        build_vllm_plan(a)
+        return
 
     import transformers
     from transformers import AutoConfig, AutoModelForCausalLM, StaticCache, DynamicCache
