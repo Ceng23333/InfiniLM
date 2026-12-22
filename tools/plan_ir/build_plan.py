@@ -509,10 +509,25 @@ def main():
                 return DynamicCache(ddp_cache_data=pairs)
             cache = DynamicCache()
         register_cache_pytree(type(cache), rebuild, a.cache)
-        # prime the cache so the decode step sees a populated past (shapes only matter)
-        with torch.no_grad():
-            inner(input_ids=torch.randint(0, cfg.vocab_size, (1, past)), position_ids=torch.arange(past).unsqueeze(0),
-                  cache_position=torch.arange(past), past_key_values=cache, use_cache=True)
+        # prefill (past==0) skips priming, but StaticCache layers allocate lazily —
+        # materialize zero cache tensors so the kv input face shapes are concrete.
+        if past == 0:
+            # real StaticCache face: (B, num_kv_heads, T, head_dim) - matches the
+            # decode plan's primed cache layout, so the kv inputs are comparable.
+            G = getattr(cfg, "num_key_value_heads", cfg.num_attention_heads)
+            D = getattr(cfg, "head_dim", cfg.hidden_size // cfg.num_attention_heads)
+            for i in range(L):
+                if cache.layers[i].keys is None:
+                    cache.layers[i].keys = torch.zeros(1, G, past + B, D, dtype=torch.bfloat16)
+                if cache.layers[i].values is None:
+                    cache.layers[i].values = torch.zeros(1, G, past + B, D, dtype=torch.bfloat16)
+        # prime the cache so the decode step sees a populated past (shapes only matter).
+        # prefill has past==0: skip priming entirely — a (1,0) input_ids call makes
+        # transformers q_norm().view() fail on a 0-element reshape.
+        if past > 0:
+            with torch.no_grad():
+                inner(input_ids=torch.randint(0, cfg.vocab_size, (1, past)), position_ids=torch.arange(past).unsqueeze(0),
+                      cache_position=torch.arange(past), past_key_values=cache, use_cache=True)
         kwargs = {"input_ids": ids, "position_ids": pos, "cache_position": cache_pos,
                   "past_key_values": cache, "use_cache": True}
         inputs.append({"name": "cache_position", "shape": [B], "dtype": "int64"})
