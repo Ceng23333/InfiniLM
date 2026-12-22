@@ -203,6 +203,21 @@ IrModel. The factory only runs when the config's `model_type` resolves to
 `ir_model` (via the `ir_model` config key) or when the override below is set.
 The env var only substitutes the plan path once that routing has happened.
 
+### One serving plan — the phase rule (M17-IR-M6)
+
+Serve with the **decode plan only**. There is no plan-per-phase selector: the
+factory/runtime never reads the plan's `phase` field (verified 2026-12-22 — no
+consumer of `native.phase`/`provenance.phase` exists in the serving path;
+serve-time dispatch is runtime-driven by attention backend and sequence
+length). Prefill-phase plans (`--phase prefill`, e.g.
+`Qwen3-8B.prefill.plan.json`) are **verification artifacts**: they export the
+prefill capture face through the same gate and are used to prove prefill
+numerics (M6 W2), not to serve. Verified census identity for Qwen3-8B: the
+prefill plans (bucket=1 sha `07dc571e…`, bucket=128 sha `8b3b915e…`) have the
+identical op census to the decode plan (sha `471bc4a1…`) — raw 3394 nodes /
+lowered 939 nodes, kinds `{gqa × dense + skeleton:[]}`, `supported=true` — the
+only differences are input-face shapes (bucket-width kv faces) and `phase`.
+
 ## 4. A/B harness shape (override)
 
 For A/B against the stock family on the same checkpoint, set
