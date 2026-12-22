@@ -276,6 +276,8 @@ class ModelRunner:
                 for req in requests
             ):
                 raise ValueError("QY MiniCPM5 only supports greedy sampling")
+            if self.model_engine.paged:
+                return self.model_engine.predict_paged(scheduler_output)
             if scheduler_output.is_prefill:
                 (req,) = requests
                 start = scheduler_output.prefix_hit_len

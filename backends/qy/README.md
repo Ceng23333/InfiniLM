@@ -1,7 +1,7 @@
 # QY MiniCPM5 bring-up
 
 This runner targets the 16A3 BF16 checkpoint with two tensor-parallel ranks,
-one or more static cache rows, greedy decoding and no prefix reuse. It uses the current
+paged or static KV storage, greedy decoding and no prefix reuse. It uses the current
 InfiniLM server, processor interface, scheduler and model runner. It is specific
 to the gated-attention, 160-expert configuration checked in `QyMiniCPM`.
 
@@ -15,13 +15,15 @@ to the gated-attention, 160-expert configuration checked in `QyMiniCPM`.
   NCCL. Each worker checks a BF16 reduction before loading the model.
   A separate native InfiniCCL smoke test lives in the Core tree. The server
   does not use that native collective path.
-- The static scheduler leases a separate KV row to each active request.
-  Prefill handles one prompt at a time in 128-token chunks. Decode batches
-  all ready leases. Completed or cancelled leases can be replaced before
-  longer sequences finish. A prefill temporarily pauses other decodes.
-- The KV page table and write slots are indexed by physical row. RoPE and
-  attention lengths use the request's own token position. Decode captures
-  one graph per batch size with replay inputs for row IDs and offsets.
+- The paged scheduler uses the current InfiniLM BlockManager to allocate
+  and reclaim physical pages. Decode requests lead a mixed scheduling step.
+  The runner executes their batched decode and then the scheduled prompt
+  chunks in order. A chunk may use multiple 128-token FlashAttention calls.
+- Physical write slots come from each request's slot mapping. The runner
+  checks every write against its block table before dispatch to either
+  rank. Position IDs and attention lengths are logical sequence offsets.
+  Decode graphs capture one shape per width and copy new slot IDs, lengths
+  and page tables into fixed input buffers on every replay.
 - Both ranks must return the same ordered token vector. QY GEMM and GEMV
   can round differently. Decode keeps dense projections row-wise for serial
   reproducibility, batching attention, MoE dispatch and TP reductions.
@@ -47,7 +49,8 @@ export PATH=/opt/xmk/bin:$PATH
 bash backends/qy/build.sh
 bash backends/qy/check.sh
 python3 backends/qy/check_batch_contracts.py
-QY_ROWS=4 bash backends/qy/serve.sh
+python3 backends/qy/check_paged.py
+QY_CACHE=paged QY_ROWS=4 QY_BLOCKS=512 bash backends/qy/serve.sh
 ```
 
 Build in an empty prefix. The extension installation also writes to the
@@ -58,24 +61,30 @@ on loopback port 18193. The request timeout is one hour.
 
 ## Continuous batching
 
-The launch script defaults to one row to preserve existing memory use.
-Set `QY_ROWS=4` for the four-client configuration. The server flag that
-controls static KV capacity is `--static-cache-capacity`. Each row reserves
-a full context on both ranks. At 65,536 tokens this costs 896 MiB per rank
-per row (28 layers, K and V, one local KV head of 128 BF16 values).
-The graph count also grows with the row limit. Size the limit for available
-memory. Static continuous decoding works independently of the paged scheduler's
-mixed-prefill flag.
+The launch script defaults to four clients with a shared pool of 512
+blocks of 256 tokens. With 28 layers, one local KV head, head dimension
+128 and BF16 K and V, the pool costs 1,792 MiB per rank. The scheduler
+admits requests against the total prompt plus generation budget and
+the model's position limit. This configuration holds 131,072 tokens
+across active sequences. Set `QY_BLOCKS` to tune the pool.
+
+Paged mode enables mixed scheduling with 256-token prompt chunks. Active
+decoders can advance between chunks. Prefill and decode use separate
+attention calls within a mixed step. Prefix caching is disabled for the
+serial comparison. Use `QY_CACHE=static QY_ROWS=1` for the earlier
+single-request configuration. The standard server flag that controls
+static capacity is `--static-cache-capacity`; paged mode uses
+`--max-batch-size`. The graph count grows with the concurrency limit.
 
 After the server is ready, run `python3 backends/qy/check_concurrency.py`
 from the host. It compares seven serial and staggered requests, including
 a page crossing, unequal output budgets and replacement of a short request
 while a longer one remains active. Check the server's `QY first decode` and
-`QY prefill` events for active widths and row reuse. Decode step counts are
+`QY prefill` events for active widths and page assignments. Decode step counts are
 cumulative by batch width. Multiply each count by its width for the number
 of decoded tokens, then include the first token from each prefill.
 
 The operator profile includes public declarations for additional InfiniLM
 models to allow linking the shared extension. It does not provide full QY kernel
 coverage for those models. This path has no support for speculative decoding,
-KV transfer, mixed prefill and decode in one forward, non-greedy sampling or other TP sizes.
+KV transfer, non-greedy sampling or other TP sizes.

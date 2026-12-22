@@ -16,6 +16,9 @@ class BatchContracts(unittest.TestCase):
     def setUp(self):
         self.qy = object.__new__(QyMiniCPM)
         self.qy.row_count = 4
+        self.qy.paged = False
+        self.qy.prompt_chunks = 0
+        self.qy.mixed_steps = 0
         self.qy.capacity = 512
         self.qy.decode_steps = Counter()
         self.qy.prefills = 0
@@ -66,7 +69,8 @@ class BatchContracts(unittest.TestCase):
             expected = [r.get_total_length() + int(r.request_id) * 30 for r in rs]
             self.qy.recv = Mock(side_effect=[expected, expected])
             self.assertEqual(ModelRunner._model_forward(engine, out), expected)
-            toks, starts, rows = self.qy.links[0].send.call_args.args[0]
+            toks, starts, tables, slots = self.qy.links[0].send.call_args.args[0]
+            rows = [table[0] // 2 for table in tables]
             self.assertEqual(rows, out.physical_rows)
             if out.is_prefill:
                 self.assertEqual(toks, list(rs[0].prompt_token_ids))

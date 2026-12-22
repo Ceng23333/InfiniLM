@@ -15,15 +15,15 @@ import torch.nn.functional as F
 from safetensors import safe_open
 
 from .qy_ops import experts, load_ops
+from .qy_paged import PAGE, plan_paged
 
 logger = logging.getLogger(__name__)
 ops = torch.ops.infinilm_qy
-PAGE = 256
 CHUNK = 128
 
 
 class Rank:
-    def __init__(self, root, config, rank, capacity, row_count):
+    def __init__(self, root, config, rank, capacity, row_count, num_blocks):
         from flash_attn import flash_attn_varlen_func, flash_attn_with_kvcache
 
         self.prefill = flash_attn_varlen_func
@@ -36,11 +36,7 @@ class Rank:
         self.graphs = {}
         self.row_count = row_count
         self.layers = []
-        pages = (capacity + PAGE - 1) // PAGE
-        self.row_stride = pages * PAGE
-        self.table = torch.arange(
-            pages * row_count, dtype=torch.int32, device="cuda"
-        ).view(row_count, pages)
+        self.table_width = (capacity + PAGE - 1) // PAGE
         inv = config.get("rope_theta", 10000.0) ** (
             -torch.arange(0, 128, 2).float() / 128
         )
@@ -107,7 +103,7 @@ class Rank:
                     layer.extend(torch.stack(ts) for ts in zip(*shards))
                     del shards
                 kv = torch.empty(
-                    (2, pages * row_count, PAGE, 1, 128),
+                    (2, num_blocks, PAGE, 1, 128),
                     device="cuda",
                     dtype=torch.bfloat16,
                 )
@@ -115,14 +111,12 @@ class Rank:
                 if i % 8 == 0:
                     print("loaded rank/layer", rank, i, flush=True)
 
-    def step(self, ids, past, rows, max_len):
-        # A single prompt chunk or one token from each active sequence.
-        # Physical cache rows may rotate, leave or join between decode steps.
+    def step(self, ids, past, table, slots, max_len):
+        # Sequence positions are logical. Only the scheduler's slot mapping
+        # identifies the physical addresses to update.
         n = ids.numel()
-        decode = n == rows.numel()
-        table = self.table.index_select(0, rows)
+        decode = n == table.size(0)
         pos = past.long() if decode else self.positions[:n] + past.long()
-        slots = rows * self.row_stride + pos
         cos, sin = self.rope.index_select(0, pos).view(n, 1, 128).chunk(2, -1)
 
         def rotate(x):
@@ -133,6 +127,7 @@ class Rank:
         if not decode:
             cuq = torch.tensor([0, n], device="cuda", dtype=torch.int32)
             cuk = torch.cat((torch.zeros_like(total), total))
+
         def project(inputs, weight):
             # QY dispatches a different accumulation order for GEMM and GEMV.
             # Keep serial projection math when leases join or leave. Attention,
@@ -182,44 +177,58 @@ class Rank:
         return project(last, self.head).float().argmax(dim=-1)
 
     def capture(self):
-        # Shapes are fixed per graph. Offsets and lease IDs remain replay inputs.
+        # The pool is empty at startup. Use one scratch block per active
+        # token; subsequent graph replays replace both mapping tensors.
         for batch in range(1, self.row_count + 1):
             ids = torch.zeros(batch, dtype=torch.long, device="cuda")
             offsets = torch.zeros(batch, dtype=torch.int32, device="cuda")
-            rows = torch.arange(batch, dtype=torch.long, device="cuda")
+            table = torch.zeros(
+                (batch, self.table_width), dtype=torch.int32, device="cuda"
+            )
+            table[:, 0] = torch.arange(batch, dtype=torch.int32, device="cuda")
+            slots = torch.arange(batch, dtype=torch.long, device="cuda") * PAGE
             for _ in range(2):
-                self.step(ids, offsets, rows, self.capacity)
+                self.step(ids, offsets, table, slots, self.capacity)
             torch.cuda.synchronize()
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
-                tokens = self.step(ids, offsets, rows, self.capacity)
-            self.graphs[batch] = graph, ids, offsets, rows, tokens
+                tokens = self.step(ids, offsets, table, slots, self.capacity)
+            self.graphs[batch] = graph, ids, offsets, table, slots, tokens
 
-    def forward(self, tokens, starts, physical_rows):
-        batch = len(physical_rows)
-        rows = torch.tensor(physical_rows, device="cuda", dtype=torch.long)
+    def forward(self, tokens, starts, tables, slots):
+        batch = len(starts)
         data = torch.tensor(tokens, device="cuda", dtype=torch.long)
+        slot_ids = torch.tensor(slots, device="cuda", dtype=torch.long)
+        # Pad with a valid page, never negative addresses. Attention lengths
+        # mask the unused tail, including stale pages from earlier requests.
+        table = torch.tensor(
+            [row + [0] * (self.table_width - len(row)) for row in tables],
+            device="cuda",
+            dtype=torch.int32,
+        )
         if batch == len(tokens):
             past = torch.tensor(starts, device="cuda", dtype=torch.int32)
             if batch in self.graphs:
-                graph, ids, offsets, leases, result = self.graphs[batch]
+                graph, ids, offsets, pages, writes, result = self.graphs[batch]
                 ids.copy_(data)
                 offsets.copy_(past)
-                leases.copy_(rows)
+                pages.copy_(table)
+                writes.copy_(slot_ids)
                 graph.replay()
             else:
-                result = self.step(data, past, rows, self.capacity)
+                result = self.step(data, past, table, slot_ids, self.capacity)
         else:
             (start,) = starts
-            for ids in data.split(CHUNK):
+            for j, ids in enumerate(data.split(CHUNK)):
                 past = torch.tensor([start], device="cuda", dtype=torch.int32)
                 start += ids.numel()
-                result = self.step(ids, past, rows, start)
+                writes = slot_ids.narrow(0, j * CHUNK, ids.numel())
+                result = self.step(ids, past, table, writes, start)
         return result.tolist()
 
 
 @torch.inference_mode()
-def worker(rank, conn, root, config, capacity, row_count, url, graph):
+def worker(rank, conn, root, config, capacity, row_count, num_blocks, url, graph):
     try:
         from infinilm import _core as core
 
@@ -256,7 +265,7 @@ def worker(rank, conn, root, config, capacity, row_count, url, graph):
             dist.all_reduce(probe)
             if probe.item() != 3:
                 raise RuntimeError("QY collective validation failed")
-            model = Rank(Path(root), config, rank, capacity, row_count)
+            model = Rank(Path(root), config, rank, capacity, row_count, num_blocks)
             if graph:
                 model.capture()
             conn.send("ready")
@@ -303,15 +312,35 @@ class QyMiniCPM:
         if (
             config.tensor_parallel_size != 2
             or config.pipeline_parallel_size != 1
-            or config.cache_type != "static"
+            or config.cache_type not in ("static", "paged")
             or config.dtype != "bfloat16"
             or config.draft_model_path
             or config.skip_load
-            or config.max_cache_len > cfg["max_position_embeddings"]
+            or (
+                config.cache_type == "static"
+                and config.max_cache_len > cfg["max_position_embeddings"]
+            )
         ):
-            raise ValueError("QY MiniCPM5 requires BF16 TP2 with static cache rows")
-        self.row_count = config.static_cache_capacity
-        self.capacity = config.max_cache_len
+            raise ValueError("QY MiniCPM5 requires BF16 TP2 with static or paged cache")
+        self.paged = config.cache_type == "paged"
+        if self.paged:
+            if (
+                config.block_size != PAGE
+                or not 1 <= config.max_batch_size <= config.num_blocks
+            ):
+                raise ValueError(
+                    "QY paged attention requires 256-token blocks and one or more blocks per concurrent request"
+                )
+            self.row_count = config.max_batch_size
+            self.num_blocks = config.num_blocks
+            self.capacity = min(self.num_blocks * PAGE, cfg["max_position_embeddings"])
+        else:
+            self.row_count = config.static_cache_capacity
+            self.capacity = config.max_cache_len
+            self.num_blocks = self.row_count * ((self.capacity + PAGE - 1) // PAGE)
+        self.mixed_steps = 0
+        self.prompt_chunks = 0
+        self.noncontiguous_steps = 0
         self.decode_steps = Counter()
         self.prefills = 0
         ctx = torch.multiprocessing.get_context("spawn")
@@ -328,8 +357,9 @@ class QyMiniCPM:
                         child,
                         config.model_path,
                         cfg,
-                        config.max_cache_len,
+                        self.capacity,
                         self.row_count,
+                        self.num_blocks,
                         url,
                         config.enable_graph,
                     ),
@@ -369,8 +399,40 @@ class QyMiniCPM:
         length = len(tokens) if prefill else 1
         if any(start < 0 or start + length > self.capacity for start in starts):
             raise ValueError("Invalid QY cache range")
+        pages = (self.capacity + PAGE - 1) // PAGE
+        tables = [list(range(row * pages, (row + 1) * pages)) for row in rows]
+        slots = [
+            row * pages * PAGE + pos
+            for row, start in zip(rows, starts)
+            for pos in range(start, start + length)
+        ]
+        return self._dispatch(tokens, starts, tables, slots, prefill)
+
+    def predict_paged(self, output):
+        decode, prompts = plan_paged(
+            output, self.num_blocks, self.capacity, self.row_count
+        )
+        self.mixed_steps += int(bool(decode.tokens and prompts))
+        self.prompt_chunks += len(prompts)
+        if any(any(y != x + 1 for x, y in zip(t, t[1:])) for t in decode.tables):
+            self.noncontiguous_steps += 1
+        result = []
+        if decode.tokens:
+            result.extend(
+                self._dispatch(
+                    decode.tokens, decode.starts, decode.tables, decode.slots, False
+                )
+            )
+        # The scheduler discards intermediate prompt predictions and resumes
+        # those requests at their newly committed token boundaries.
+        for p in prompts:
+            result.extend(self._dispatch(p.tokens, p.starts, p.tables, p.slots, True))
+        return result
+
+    def _dispatch(self, tokens, starts, tables, slots, prefill):
+        batch = len(starts)
         for link in self.links:
-            link.send((tokens, starts, rows))
+            link.send((tokens, starts, tables, slots))
         outputs = [self.recv(link) for link in self.links]
         if (
             not isinstance(outputs[0], list)
@@ -380,20 +442,37 @@ class QyMiniCPM:
         ):
             raise RuntimeError(f"QY TP2 failed or diverged: {outputs}")
         if prefill:
-            self.prefills += 1
-            logger.info(
-                "QY prefill row=%d count=%d decode_steps=%s",
-                rows[0],
-                self.prefills,
-                dict(self.decode_steps),
-            )
+            if starts[0] == 0:
+                self.prefills += 1
+            if starts[0] == 0 or self.prompt_chunks % 128 == 0:
+                logger.info(
+                    "QY prefill first_block=%d offset=%d count=%d chunks=%d mixed=%d decode_steps=%s",
+                    tables[0][0],
+                    starts[0],
+                    self.prefills,
+                    self.prompt_chunks,
+                    self.mixed_steps,
+                    dict(self.decode_steps),
+                )
         else:
             self.decode_steps[batch] += 1
             if self.decode_steps[batch] == 1:
-                logger.info("QY first decode batch=%d rows=%s", batch, rows)
+                logger.info(
+                    "QY first decode batch=%d first_blocks=%s",
+                    batch,
+                    [row[0] for row in tables],
+                )
         return outputs[0]
 
     def close(self):
+        logger.info(
+            "QY paged=%s blocks=%d chunks=%d mixed=%d noncontiguous_steps=%d",
+            self.paged,
+            self.num_blocks,
+            self.prompt_chunks,
+            self.mixed_steps,
+            self.noncontiguous_steps,
+        )
         logger.info(
             "QY final prefills=%d decode_steps=%s",
             self.prefills,
