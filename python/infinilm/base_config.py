@@ -179,7 +179,7 @@ class BaseConfig:
             default="auto",
             help=(
                 "device platform: auto, cpu, nvidia, metax, moore, iluvatar, "
-                "cambricon, ascend, hygon, or backend name "
+                "cambricon, ascend, hygon, qy, or backend name "
                 "(cuda/mlu/musa/npu)"
             ),
         )
@@ -522,6 +522,7 @@ class BaseConfig:
                 "metax",
                 "hygon",
                 "iluvatar",
+                "qy",
                 "nvidia",
             ):
                 if infinicore.get_device_count(device_name) > 0:
@@ -579,6 +580,7 @@ class BaseConfig:
             "moore": "musa",
             "iluvatar": "iluvatar",
             "hygon": "hygon",
+            "qy": "qy",
         }
         device = device.lower()
         if device == "auto":

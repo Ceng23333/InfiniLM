@@ -67,6 +67,20 @@ class ModelRunner:
                 "NSA request ownership does not support speculative decoding or KV transfer"
             )
         self._init_device()
+        self._qy_minicpm = (
+            config.device == "qy"
+            and read_hf_config(config.model_path).get("model_type") == "minicpm5_moe"
+        )
+        if self._qy_minicpm:
+            from .qy_minicpm import QyMiniCPM
+            from ...processors.minicpm5_processor import MiniCPM5Processor
+
+            if self.kv_transfer_config and self.kv_transfer_config.kv_connector:
+                raise ValueError("QY MiniCPM5 does not support KV transfer")
+            self.pipeline_control = self.kv_connector = self.speculative_runner = None
+            self.processor = MiniCPM5Processor(config.model_path) if initialize_processor else None
+            self.model_engine = QyMiniCPM(config)
+            return
 
         # Initialize KV cache based on cache type
         if config.cache_type == "static":
@@ -202,6 +216,7 @@ class ModelRunner:
             "cpu",
             "cuda",
             "hygon",
+            "qy",
             "iluvatar",
             "metax",
             "mlu",
@@ -254,6 +269,17 @@ class ModelRunner:
         )
 
     def _model_forward(self, scheduler_output):
+        if self._qy_minicpm:
+            (req,) = scheduler_output.scheduled_requests
+            if req.sampling_params.temperature != 0 and req.sampling_params.top_k != 1:
+                raise ValueError("QY MiniCPM5 only supports greedy sampling")
+            if scheduler_output.is_prefill:
+                start = scheduler_output.prefix_hit_len
+                ids = list(req.get_input_tokens()[start:])
+            else:
+                start = req.get_total_length() - 1
+                ids = [req.generated_token_ids[-1]]
+            return [self.model_engine.predict(ids, start)]
         nsa_owner = None
         if self._nsa_paged_owner:
             if self._nsa_scheduler is None:
@@ -400,6 +426,8 @@ class ModelRunner:
         # interpreter shutdown, where module and CUDA destruction order is no
         # longer deterministic.
         self.speculative_runner = None
+        if self._qy_minicpm:
+            self.model_engine.close()
         self.model_engine = None
         self._nsa_scheduler = None
 
