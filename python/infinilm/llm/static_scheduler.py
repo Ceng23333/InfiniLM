@@ -71,7 +71,7 @@ class StaticScheduler:
     """Request scheduler for separate prefills and batched decode over physical cache rows.
 
     Simplified scheduling logic:
-    - Prefill is one request; two ready leases may decode together
+    - Prefill is one request; ready leases may decode together
     - No cache block management needed
     - Simple waiting queue for incoming requests
     - Prefix cache reuse via chained block hashing (block size = _BLOCK_SIZE)
@@ -162,7 +162,7 @@ class StaticScheduler:
                 raise
 
     def schedule(self) -> Optional[StaticSchedulerOutput]:
-        """Schedule one prefill or one/two ready decode requests."""
+        """Schedule one prefill or a batch of ready decode requests."""
         while True:
             if self._poisoned_rows:
                 raise RuntimeError("static cache row has an unresolved failed forward")

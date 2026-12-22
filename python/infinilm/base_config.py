@@ -88,6 +88,7 @@ class BaseConfig:
 
         self.batch_size = self.args.batch_size
         self.max_batch_size = self.args.max_batch_size
+        self.static_cache_capacity = self.args.static_cache_capacity
         self.input_len = self.args.input_len
         self.output_len = self.args.output_len
         self.max_new_tokens = self.args.max_new_tokens
@@ -290,6 +291,12 @@ class BaseConfig:
 
         # --- Length and infer parameters ---
         self.parser.add_argument("--batch-size", type=int, default=1)
+        self.parser.add_argument(
+            "--static-cache-capacity",
+            type=int,
+            default=1,
+            help="Number of independent KV rows for static-cache continuous decoding",
+        )
         self.parser.add_argument(
             "--max-batch-size",
             type=int,

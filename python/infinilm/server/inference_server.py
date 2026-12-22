@@ -153,6 +153,7 @@ class InferenceServer:
         tool_call_parser: str = "none",
         chunked_prefill_size: int = 0,
         enable_mixed_batching: bool = False,
+        static_cache_capacity: int = 1,
     ):
         """Initialize inference server.
 
@@ -166,6 +167,7 @@ class InferenceServer:
             cache_type: Cache type ('paged' or 'static').
             max_tokens: Default maximum tokens to generate.
             max_batch_size: Maximum batch size for inference (only for paged cache).
+            static_cache_capacity: Maximum concurrent leases for static KV cache.
             num_blocks: Number of KV cache blocks (only for paged cache).
             block_size: Size of each KV cache block (only for paged cache).
             max_cache_len: Maximum sequence length (only for static cache).
@@ -197,6 +199,7 @@ class InferenceServer:
         self.cache_type = cache_type
         self.max_tokens = max_tokens
         self.max_batch_size = max_batch_size
+        self.static_cache_capacity = static_cache_capacity
         self.num_blocks = num_blocks
         self.block_size = block_size
         self.max_cache_len = max_cache_len
@@ -250,6 +253,7 @@ class InferenceServer:
                 moe_ep_size=self.moe_ep_size,
                 cache_type=self.cache_type,
                 max_batch_size=self.max_batch_size,
+                static_cache_capacity=self.static_cache_capacity,
                 max_tokens=self.max_tokens,
                 num_blocks=self.num_blocks,
                 block_size=self.block_size,
@@ -981,6 +985,7 @@ def main():
         cache_type="paged" if cfg.enable_paged_attn else "static",
         max_tokens=cfg.max_new_tokens,
         max_batch_size=cfg.max_batch_size,
+        static_cache_capacity=cfg.static_cache_capacity,
         num_blocks=cfg.num_blocks,
         block_size=cfg.block_size,
         max_cache_len=cfg.max_cache_len,

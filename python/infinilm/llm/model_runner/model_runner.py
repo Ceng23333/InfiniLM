@@ -270,16 +270,24 @@ class ModelRunner:
 
     def _model_forward(self, scheduler_output):
         if self._qy_minicpm:
-            (req,) = scheduler_output.scheduled_requests
-            if req.sampling_params.temperature != 0 and req.sampling_params.top_k != 1:
+            requests = scheduler_output.scheduled_requests
+            if any(
+                req.sampling_params.temperature != 0 and req.sampling_params.top_k != 1
+                for req in requests
+            ):
                 raise ValueError("QY MiniCPM5 only supports greedy sampling")
             if scheduler_output.is_prefill:
+                (req,) = requests
                 start = scheduler_output.prefix_hit_len
+                starts = [start]
                 ids = list(req.get_input_tokens()[start:])
             else:
-                start = req.get_total_length() - 1
-                ids = [req.generated_token_ids[-1]]
-            return [self.model_engine.predict(ids, start)]
+                starts = [req.get_total_length() - 1 for req in requests]
+                ids = [req.generated_token_ids[-1] for req in requests]
+            return self.model_engine.predict_batch(
+                ids, starts, scheduler_output.physical_rows,
+                prefill=scheduler_output.is_prefill,
+            )
         nsa_owner = None
         if self._nsa_paged_owner:
             if self._nsa_scheduler is None:

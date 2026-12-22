@@ -23,7 +23,7 @@ class EngineConfig:
         moe_ep_size: MoE expert-parallel size.
         cache_type: Cache type ('paged' or 'static').
         max_batch_size: Maximum batch size for inference (only for paged cache).
-        static_cache_capacity: Physical static KV rows (1 or 2); prefills are separate and decode can batch both rows.
+        static_cache_capacity: Physical static KV rows; prefills are separate and decode can batch active rows.
         max_tokens: Default maximum tokens to generate.
         num_blocks: Number of KV cache blocks (only for paged cache).
         block_size: Size of each KV cache block (only for paged cache).
