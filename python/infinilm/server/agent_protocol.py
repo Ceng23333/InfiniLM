@@ -122,6 +122,36 @@ def _normalize_reasoning_effort(effort, parser):
     return effort
 
 
+def _validate_response_format(data):
+    """Validate response-format before a request reaches the engine.
+
+    The QY backend currently has no grammar-constrained decoder. Silently
+    ignoring JSON modes makes a client believe a JSON guarantee was applied
+    when it was not. ``text`` is the explicit ordinary-chat contract.
+    """
+    response_format = data.get("response_format")
+    if response_format is None:
+        return
+    if not isinstance(response_format, dict):
+        raise AgentProtocolError("response_format must be an object")
+    kind = response_format.get("type")
+    if kind == "text":
+        if len(response_format) != 1:
+            raise AgentProtocolError("response_format type=text accepts no extra fields")
+        return
+    if kind == "json_object":
+        raise AgentProtocolError(
+            "response_format type=json_object is unsupported: constrained decoding is not available"
+        )
+    if kind == "json_schema":
+        raise AgentProtocolError(
+            "response_format type=json_schema is unsupported: constrained decoding is not available"
+        )
+    raise AgentProtocolError(
+        "response_format.type must be one of text, json_object or json_schema"
+    )
+
+
 def _message_text(content):
     """Extract plain text from a string or OpenAI-style content parts."""
     if isinstance(content, str):
@@ -224,6 +254,7 @@ def prepare_agent_request(data, parser="none", template_variables=None):
         raise AgentProtocolError("include_usage must be boolean")
     if not isinstance(data.get("parallel_tool_calls", True), bool):
         raise AgentProtocolError("parallel_tool_calls must be boolean")
+    _validate_response_format(data)
     tools = data.get("tools")
     if tools is None:
         tools = []

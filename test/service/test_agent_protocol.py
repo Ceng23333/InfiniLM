@@ -301,6 +301,59 @@ def test_invalid_tool_requests(fields):
 
 
 @pytest.mark.parametrize(
+    "response_format",
+    [None, {"type": "text"}],
+    ids=["omitted", "explicit-text"],
+)
+def test_text_response_format_is_explicit_and_preserved(response_format):
+    fields = {} if response_format is None else {"response_format": response_format}
+    data, _, _ = protocol.prepare_agent_request(
+        {"messages": [{"role": "user", "content": "hello"}], **fields},
+        "none",
+    )
+    if response_format is None:
+        assert "response_format" not in data
+    else:
+        assert data["response_format"] == response_format
+
+
+@pytest.mark.parametrize(
+    "response_format,expected",
+    [
+        (
+            {"type": "json_object"},
+            "response_format type=json_object is unsupported",
+        ),
+        (
+            {"type": "json_schema", "json_schema": {"name": "Answer"}},
+            "response_format type=json_schema is unsupported",
+        ),
+        (
+            {"type": "yaml"},
+            "response_format.type must be one of text, json_object or json_schema",
+        ),
+        (
+            {"type": "text", "extra": True},
+            "response_format type=text accepts no extra fields",
+        ),
+        ("json_object", "response_format must be an object"),
+    ],
+    ids=["json-object", "json-schema", "unknown", "text-extra", "wrong-shape"],
+)
+def test_unsupported_response_formats_fail_before_generation(
+    response_format, expected
+):
+    with pytest.raises(Error, match=expected):
+        protocol.prepare_agent_request(
+            {
+                "messages": [{"role": "user", "content": "hello"}],
+                "response_format": response_format,
+            },
+            "none",
+        )
+
+
+@pytest.mark.parametrize(
     "messages",
     [
         tool_history()[1:],

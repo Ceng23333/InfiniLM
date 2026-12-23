@@ -62,6 +62,11 @@ and named choices are checked against the generated result; they do not enable
 constrained decoding. This check applies to normal stops: exhausting the output
 budget before a call retains `length`, generated content and usage. An incomplete
 tool structure still fails validation. `parallel_tool_calls: false` rejects multiple calls.
+The QY server accepts `response_format: {"type": "text"}` explicitly. It rejects
+`json_object` and `json_schema` with a deterministic 400 error because this
+backend has no grammar-constrained decoder. It also rejects unknown response
+format types and extra fields on the explicit text form. Clients must validate
+ordinary assistant JSON themselves until constrained decoding is implemented.
 XML arguments retain schema-declared strings, including object-level references
 and applicators. Ambiguous string/JSON assignments are checked against the whole
 schema with at most 256 candidate validations; exceeding this bound fails with a
