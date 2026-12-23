@@ -34,7 +34,7 @@ to the gated-attention, 160-expert configuration checked in `QyMiniCPM`.
 
 Use fresh, dedicated checkouts in `/work/InfiniLM` and `/work/InfiniCore`,
 including pinned sources for InfiniRT, InfiniOps and InfiniCCL, plus the
-InfiniLM json and spdlog dependencies. Use the Denglin SDK image `434bf325000a`
+InfiniLM json and spdlog dependencies. Use the QY SDK image `434bf325000a`
 with dlrt, 16 GiB shared memory, and both DL_DEVICES and DENGLIN_DEVICES set to
 `2,3` at container creation. Only physical GPU nodes 2 and 3 should be visible.
 The image uses bash as its entrypoint. Use `-lc` for the command. When the

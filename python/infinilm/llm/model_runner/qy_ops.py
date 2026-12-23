@@ -1,4 +1,4 @@
-"""Denglin BF16 inference kernels for the QY tensor-parallel runner."""
+"""QY BF16 inference kernels for the QY tensor-parallel runner."""
 import importlib.util
 from pathlib import Path
 
