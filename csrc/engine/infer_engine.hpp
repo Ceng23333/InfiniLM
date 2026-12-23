@@ -61,6 +61,10 @@ public:
     void reset_cache(const cache::CacheConfig *new_config);
 
     std::vector<std::vector<infinilm::runtime::Tensor>> get_kv_cache();
+
+    // W1 debug: per-rank, per-layer raw KV cache bytes, copied on the worker
+    // thread so the device->host transfer happens on the owning runtime.
+    std::vector<std::vector<std::string>> dump_kv_cache_host();
     void copy_mamba_state(size_t src_row, size_t dst_row);
     // Readonly real VideoNSA raw-pool lifetime; never a tensor pointer.
     std::uint64_t get_nsa_pool_epoch();

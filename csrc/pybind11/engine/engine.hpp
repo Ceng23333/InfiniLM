@@ -141,6 +141,22 @@ inline void bind_infer_engine(py::module &m) {
                 return self.forward(frozen_input); }, "Run inference on all ranks with arbitrary arguments")
         .def("reset_cache", [](InferEngine &self, std::shared_ptr<cache::CacheConfig> cfg) { self.reset_cache(cfg ? cfg.get() : nullptr); }, py::arg("cache_config") = py::none(), py::call_guard<py::gil_scoped_release>())
         .def("get_kv_cache", &InferEngine::get_kv_cache, py::call_guard<py::gil_scoped_release>(), "Get per-rank kv cache list")
+        .def("dump_kv_cache_host", [](InferEngine &self) {
+            std::vector<std::vector<std::string>> out;
+            {
+                py::gil_scoped_release release;
+                out = self.dump_kv_cache_host();
+            }
+            py::list ranks(out.size());
+            for (std::size_t r = 0; r < out.size(); ++r) {
+                py::list layers(out[r].size());
+                for (std::size_t l = 0; l < out[r].size(); ++l) {
+                    layers[l] = py::bytes(out[r][l]);
+                }
+                ranks[r] = layers;
+            }
+            return ranks;
+        }, "W1 debug: per-rank per-layer raw KV cache bytes copied on the worker thread")
         .def("copy_mamba_state", &InferEngine::copy_mamba_state, py::call_guard<py::gil_scoped_release>(), "Copy one mamba state pool row to another on every rank")
         .def("get_nsa_pool_epoch", [](InferEngine &self) {
             py::gil_scoped_release release;

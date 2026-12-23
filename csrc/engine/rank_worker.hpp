@@ -156,6 +156,10 @@ public:
 
     std::vector<infinilm::runtime::Tensor> get_kv_cache();
 
+    // W1 debug: copy every KV cache tensor to host memory on the worker thread
+    // (the owning runtime thread) and return raw bytes per layer.
+    std::vector<std::string> dump_kv_cache_host();
+
     /// Copy one state pool row on every layer between two rows of the pool.
     /// Used by the mamba snapshot pool to save/restore recurrent state
     /// snapshots at block boundaries; each rank copies its own shard on its

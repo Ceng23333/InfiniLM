@@ -673,6 +673,25 @@ std::vector<std::vector<infinilm::runtime::Tensor>> InferEngine::get_kv_cache() 
     return kv_cache_list;
 }
 
+std::vector<std::vector<std::string>> InferEngine::dump_kv_cache_host() {
+    std::lock_guard<std::mutex> submission_lock(submission_mutex_);
+    if (nsa_pool_epoch_) {
+        throw std::invalid_argument("NSA borrowed KV writers are outside owner slice");
+    }
+    std::vector<std::vector<std::string>> result;
+    if (workers_.empty()) {
+        throw std::runtime_error("InferEngine::dump_kv_cache_host: no workers");
+    }
+    result.reserve(workers_.size());
+    for (auto &worker : workers_) {
+        result.push_back(worker->dump_kv_cache_host());
+    }
+    for (auto &worker : workers_) {
+        worker->wait();
+    }
+    return result;
+}
+
 void InferEngine::copy_mamba_state(size_t src_row, size_t dst_row) {
     std::lock_guard<std::mutex> submission_lock(submission_mutex_);
     // Fan out to every rank: TP shards the state heads, so each rank must

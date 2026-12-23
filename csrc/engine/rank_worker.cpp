@@ -463,6 +463,38 @@ std::vector<infinilm::runtime::Tensor> RankWorker::get_kv_cache() {
     return forward_context_.kv_cache_vec;
 }
 
+std::vector<std::string> RankWorker::dump_kv_cache_host() {
+    std::unique_lock<std::mutex> lk(mutex_);
+    if (nsa_pool_epoch_) {
+        throw std::invalid_argument("NSA borrowed KV writer unsupported");
+    }
+    cv_.wait(lk, [&] { return init_done_ || should_exit_; });
+
+    if (should_exit_) {
+        auto failure = failure_;
+        lk.unlock();
+        if (failure) {
+            std::rethrow_exception(failure);
+        }
+        throw std::runtime_error("RankWorker stopped; cannot dump kv cache");
+    }
+
+    ASSERT(forward_context_.kv_cache_vec.size() > 0 && "RankWorker::dump_kv_cache_host(): kv_cache_vec is empty");
+
+    std::vector<std::string> out;
+    out.reserve(forward_context_.kv_cache_vec.size());
+    for (const auto &tensor : forward_context_.kv_cache_vec) {
+        const auto nbytes = tensor->nbytes();
+        std::string buf(nbytes, 0);
+        if (nbytes) {
+            runtime_->memcpyD2H(buf.data(), tensor->data(), nbytes);
+        }
+        out.push_back(std::move(buf));
+    }
+    lk.unlock();
+    return out;
+}
+
 void RankWorker::copy_mamba_state(size_t src_row, size_t dst_row) {
     // Asynchronous submission: the caller fans out to every rank first and
     // then waits on each worker, so the per-rank copies overlap.

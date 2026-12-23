@@ -524,6 +524,76 @@ STATE.md). The serving band exists to catch flag divergence — a fused flag
 flipping shows up as a tiny systematic logits change that bitwise-equality at
 TP4 reduction order would not isolate — not to measure speed.
 
+## 10b. Chunked prefill
+
+**How to enable.** Chunking is OFF by default; it is enabled only by the CLI flag
+`--chunked-prefill-size N` (accepted by `inference_server.py` and the `LLM(...)`
+constructor). The scheduler clamps `N` to a cache-block multiple at init (with
+`--block-size 256`, a `--chunked-prefill-size 300` becomes 256), so a genuine
+block-misaligned slice only ever appears as the **final partial chunk** (e.g. a 556-token
+prompt with chunk 256 runs as 256 + 256 + 44). `enable_mixed_batching` additionally
+allows chunking to be capped by the per-step token budget. Note: the env names
+`INFINI_LONG_PREFILL_THRESHOLD` / `INFINI_MAX_NUM_BATCHED_TOKENS` (seen on other
+vLLM-derivative stacks) are **dead on this repo** — nothing reads them; the repo reads
+`INFINILM_MAX_NUM_BATCHED_TOKENS`. Chunking is a scheduler/runtime behavior and is
+invisible to the plan artifact (single-plan rule, IR-M6): no plan change is needed or made.
+
+**The numerics contract (M7-W1/W2, Qwen3-8B, mars GPU).** bf16 divergence between a
+chunked prefill and a single-shot prefill of the same prompt is **shape-dependent GEMM
+numerics**, not a chunking defect — the chunked path is exactly correct. Gate chunked
+prefill by these three rules, NOT by single-vs-chunk equality:
+
+1. **Chunk-k KV == standalone same-shape prefill KV, bitwise.** Measured with the
+   `InferEngine.dump_kv_cache_host()` debug API (per-rank/per-layer raw cache bytes;
+   dump layout `[K | V]`, per-token block = 256 tok x 8 kv_heads x 128 dim x 2 B = 0.5 MiB
+   per half). Chunk 1 (tokens 0-255) of a 512-token/chunk-256 run is **bitwise identical**
+   to a standalone 256-token prefill (K and V, layer 1 raw diff = 0; reproduced on both
+   the native and the IrModel family). Chunks k>1 intentionally cannot match a standalone
+   prefill of their own token slice (their hidden states attend to the full prefix); the
+   correct shape-class comparison for them is against the matching slice of a single-shot
+   run of the same total prompt, which lands in the recorded 1-ulp class below.
+2. **Determinism.** Chunked runs are bitwise deterministic across fresh processes
+   (KV cache sha256 + greedy tokens identical over 3 repeats at 512/chunk-256, 2 repeats
+   at 556/chunk-300 and at serve level).
+3. **Coherence.** Greedy continuation after a chunked prefill is identical across repeats
+   and retrieves planted context (the "ZEBRA-4271" probe hits at 762 tokens/chunk-256
+   unit shape and at 5150 tokens/chunk-1024 serve shape).
+
+Cross-shape (chunked vs single-shot) KV/logits differences are the recorded accuracy
+class: ~99 % of differing bf16 elements move by <= 4 ulps (p99 1-4; the max-ulp tail is
+near-zero values crossing exponent boundaries), same as the M2 precedent. Greedy tokens
+may diverge from single-shot from ~17 decoded tokens in at long prompts (5150) — an
+expected residual, not a failure; within one shape family the chunked run is its own
+deterministic reference.
+
+**Cross-family note.** At TP1 the native family and the IrModel family (staged config,
+decode plan, provenance line confirmed) produce **bitwise identical** chunked-prefill KV
+and tokens (512 and 1024 prompts, chunk 256) — same kernels. Cross-family equality is a
+TP1 fact; at TP4 greedy continuations between families live in the M2/M6 accuracy class
+and must not be gated on equality.
+
+**Misalignment note.** Plain misaligned chunk sizes are aligned away at init; the
+misaligned case is exercised by the final partial chunk (verified: 256 + 256 + 44 run is
+deterministic, its chunk-1 matches standalone-256 bitwise, its final partial chunk matches
+the single-shot same-slice within the recorded class, and the continuation retrieves the
+planted code).
+
+**Chunking overhead (e2e, evalscope gsm8k N=200 O=512, sequential, TP4 paged+graph,
+`--chunked-prefill-size 1024`, 2026-12-23 pod tj-112).** Unchunked records of M6:
+native 35.21 tok/s, IrModel 33.87 tok/s. With chunking: native 34.04 tok/s
+(avg lat 15.041 s) = **−3.3 %**, inside a small-overhead expectation; IrModel
+29.44 tok/s (avg lat 17.392 s) = **−13.1 % vs its own M6 record** and −13.5 % vs
+chunked native — **beyond the ±5 % band**, recorded honestly as an open M7 follow-up
+(ir decode-plan path under chunked scheduling; the "Device graph disabled" warnings
+are identical in the M6 unchunked ir log, so graph capture is not the delta).
+Accuracy class is equal (both legs 0.0 on BLEU/Rouge exactly as the M6 run of record;
+27/200 greedy texts byte-identical across legs, the TP4 bf16 chaos class).
+
+**Verification recipes of record** (`scratch-m7/` in the milestone worktree):
+`m7_w2_unit.py` + `m7w2_run.sh` (unit parity + KV dumps), `m7w2_analyze3.py` (gate
+analyzer), `m7w3_driver.sh` (TP4 serve sanity with chunking), `m7w3_e2e.sh` (chunked
+e2e bench).
+
 ## Device portability
 
 **One plan artifact rebuilds on any device the vendored runtime covers.** The
