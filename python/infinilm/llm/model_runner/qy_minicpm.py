@@ -14,6 +14,8 @@ import torch.distributed as dist
 import torch.nn.functional as F
 from safetensors import safe_open
 
+from infinilm.constraints import mask_logits
+
 from .qy_ops import experts, load_ops
 from .qy_paged import PAGE, plan_paged
 
@@ -111,7 +113,7 @@ class Rank:
                 if i % 8 == 0:
                     print("loaded rank/layer", rank, i, flush=True)
 
-    def step(self, ids, past, table, slots, max_len):
+    def step(self, ids, past, table, slots, max_len, allowed_token_ids=None):
         # Sequence positions are logical. Only the scheduler's slot mapping
         # identifies the physical addresses to update.
         n = ids.numel()
@@ -174,7 +176,10 @@ class Rank:
             dist.all_reduce(y)
             x = x + y
         last = ops.rms(x if decode else x[-1:], self.norm, self.eps, self.stream)
-        return project(last, self.head).float().argmax(dim=-1)
+        logits = project(last, self.head).float()
+        if allowed_token_ids is not None:
+            logits = mask_logits(logits, allowed_token_ids)
+        return logits.argmax(dim=-1)
 
     def capture(self):
         # The pool is empty at startup. Use one scratch block per active
@@ -195,7 +200,7 @@ class Rank:
                 tokens = self.step(ids, offsets, table, slots, self.capacity)
             self.graphs[batch] = graph, ids, offsets, table, slots, tokens
 
-    def forward(self, tokens, starts, tables, slots):
+    def forward(self, tokens, starts, tables, slots, allowed_token_ids=None):
         batch = len(starts)
         data = torch.tensor(tokens, device="cuda", dtype=torch.long)
         slot_ids = torch.tensor(slots, device="cuda", dtype=torch.long)
@@ -208,7 +213,10 @@ class Rank:
         )
         if batch == len(tokens):
             past = torch.tensor(starts, device="cuda", dtype=torch.int32)
-            if batch in self.graphs:
+            # Dynamic grammar masks cannot be represented by a graph captured
+            # for an unconstrained vocabulary. Run the eager path whenever a
+            # request supplies an allow-list.
+            if allowed_token_ids is None and batch in self.graphs:
                 graph, ids, offsets, pages, writes, result = self.graphs[batch]
                 ids.copy_(data)
                 offsets.copy_(past)
@@ -216,14 +224,28 @@ class Rank:
                 writes.copy_(slot_ids)
                 graph.replay()
             else:
-                result = self.step(data, past, table, slot_ids, self.capacity)
+                result = self.step(
+                    data,
+                    past,
+                    table,
+                    slot_ids,
+                    self.capacity,
+                    allowed_token_ids,
+                )
         else:
             (start,) = starts
             for j, ids in enumerate(data.split(CHUNK)):
                 past = torch.tensor([start], device="cuda", dtype=torch.int32)
                 start += ids.numel()
                 writes = slot_ids.narrow(0, j * CHUNK, ids.numel())
-                result = self.step(ids, past, table, writes, start)
+                result = self.step(
+                    ids,
+                    past,
+                    table,
+                    writes,
+                    start,
+                    allowed_token_ids,
+                )
         return result.tolist()
 
 
@@ -385,7 +407,7 @@ class QyMiniCPM:
     def predict(self, tokens, start):
         return self.predict_batch(tokens, [start], [0], prefill=True)[0]
 
-    def predict_batch(self, tokens, starts, rows, *, prefill):
+    def predict_batch(self, tokens, starts, rows, *, prefill, allowed_token_ids=None):
         batch = len(rows)
         if (
             not batch
@@ -406,7 +428,14 @@ class QyMiniCPM:
             for row, start in zip(rows, starts)
             for pos in range(start, start + length)
         ]
-        return self._dispatch(tokens, starts, tables, slots, prefill)
+        return self._dispatch(
+            tokens,
+            starts,
+            tables,
+            slots,
+            prefill,
+            allowed_token_ids=allowed_token_ids,
+        )
 
     def predict_paged(self, output):
         decode, prompts = plan_paged(
@@ -429,10 +458,19 @@ class QyMiniCPM:
             result.extend(self._dispatch(p.tokens, p.starts, p.tables, p.slots, True))
         return result
 
-    def _dispatch(self, tokens, starts, tables, slots, prefill):
+    def _dispatch(
+        self,
+        tokens,
+        starts,
+        tables,
+        slots,
+        prefill,
+        *,
+        allowed_token_ids=None,
+    ):
         batch = len(starts)
         for link in self.links:
-            link.send((tokens, starts, tables, slots))
+            link.send((tokens, starts, tables, slots, allowed_token_ids))
         outputs = [self.recv(link) for link in self.links]
         if (
             not isinstance(outputs[0], list)
