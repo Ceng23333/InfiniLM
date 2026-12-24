@@ -12,6 +12,7 @@ from .protocol import (
     UnsupportedConstraintError,
     mask_logits,
 )
+from .runtime import JsonConstraintRuntime
 
 __all__ = [
     "ConstraintError",
@@ -21,4 +22,5 @@ __all__ = [
     "is_complete_json_object",
     "is_json_object_prefix",
     "mask_logits",
+    "JsonConstraintRuntime",
 ]
