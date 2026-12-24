@@ -353,6 +353,19 @@ def test_unsupported_response_formats_fail_before_generation(
         )
 
 
+def test_json_object_is_admitted_only_for_constrained_backend():
+    request = {
+        "messages": [{"role": "user", "content": "hello"}],
+        "response_format": {"type": "json_object"},
+    }
+    with pytest.raises(Error, match="json_object is unsupported"):
+        protocol.prepare_agent_request(request, "none")
+    prepared, _, _ = protocol.prepare_agent_request(
+        request, "none", supports_json_object=True
+    )
+    assert prepared["response_format"] == {"type": "json_object"}
+
+
 @pytest.mark.parametrize(
     "messages",
     [

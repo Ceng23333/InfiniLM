@@ -4,6 +4,11 @@ from dataclasses import dataclass, field
 from typing import Any, Generator
 
 from infinilm.cache.cache import PagedKVCacheConfig, StaticKVCacheConfig
+from infinilm.constraints import (
+    ConstraintError,
+    JsonConstraintRuntime,
+    UnsupportedConstraintError,
+)
 from infinilm.config.engine_config import EngineConfig
 from infinilm.distributed import DistConfig
 from infinilm.distributed.pipeline_transport import PipelineControlServer
@@ -80,6 +85,14 @@ class ModelRunner:
             self.pipeline_control = self.kv_connector = self.speculative_runner = None
             self.processor = MiniCPM5Processor(config.model_path) if initialize_processor else None
             self.model_engine = QyMiniCPM(config)
+            self._qy_constraint_runtime = (
+                JsonConstraintRuntime(
+                    self.processor.get_tokenizer(),
+                    [self.model_engine.eos_token_id],
+                )
+                if self.processor is not None
+                else None
+            )
             return
 
         # Initialize KV cache based on cache type
@@ -278,6 +291,11 @@ class ModelRunner:
                 raise ValueError("QY MiniCPM5 only supports greedy sampling")
             if self.model_engine.paged:
                 return self.model_engine.predict_paged(scheduler_output)
+            allowlists = [self._qy_constraint_allowlist(req) for req in requests]
+            constrained = [allowlist for allowlist in allowlists if allowlist is not None]
+            if constrained and len(requests) != 1:
+                raise ValueError("QY strict JSON requires one serial-cache request at a time")
+            allowed_token_ids = constrained[0] if constrained else None
             if scheduler_output.is_prefill:
                 (req,) = requests
                 start = scheduler_output.prefix_hit_len
@@ -289,6 +307,7 @@ class ModelRunner:
             return self.model_engine.predict_batch(
                 ids, starts, scheduler_output.physical_rows,
                 prefill=scheduler_output.is_prefill,
+                allowed_token_ids=allowed_token_ids,
             )
         nsa_owner = None
         if self._nsa_paged_owner:
@@ -358,6 +377,34 @@ class ModelRunner:
         sampled_tokens_list = sampled_tokens.to_numpy().tolist()
 
         return sampled_tokens_list
+
+    def _qy_constraint_allowlist(self, req):
+        """Advance one request-local JSON state and return its next mask."""
+        request_data = req.request_data or {}
+        response_format = request_data.get("response_format")
+        if response_format is None:
+            return None
+        if not isinstance(response_format, dict):
+            raise ConstraintError("response_format must be an object")
+        if response_format.get("type") == "text":
+            return None
+        if self.model_engine.paged:
+            raise ValueError("QY strict JSON currently requires serial cache")
+        if self._qy_constraint_runtime is None:
+            raise RuntimeError("QY tokenizer is unavailable for strict JSON")
+        state = getattr(req, "_qy_constraint_state", None)
+        if state is None:
+            state = self._qy_constraint_runtime.create(response_format)
+            req._qy_constraint_state = state
+            req._qy_constraint_consumed = 0
+        consumed = getattr(req, "_qy_constraint_consumed", 0)
+        generated = req.generated_token_ids
+        for token_id in generated[consumed:]:
+            state = self._qy_constraint_runtime.advance(state, token_id)
+            consumed += 1
+        req._qy_constraint_state = state
+        req._qy_constraint_consumed = consumed
+        return self._qy_constraint_runtime.allowed_token_ids(state)
 
     def _model_forward_with_speculative(self, scheduler_output, model_input):
         return self.speculative_runner.forward(scheduler_output, model_input)

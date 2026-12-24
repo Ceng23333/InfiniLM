@@ -122,12 +122,12 @@ def _normalize_reasoning_effort(effort, parser):
     return effort
 
 
-def _validate_response_format(data):
+def _validate_response_format(data, *, supports_json_object=False):
     """Validate response-format before a request reaches the engine.
 
-    The QY backend currently has no grammar-constrained decoder. Silently
-    ignoring JSON modes makes a client believe a JSON guarantee was applied
-    when it was not. ``text`` is the explicit ordinary-chat contract.
+    Backends opt into ``json_object`` only after installing a constrained
+    decoder. Silently ignoring JSON modes makes a client believe a guarantee
+    was applied when it was not. ``text`` is the ordinary-chat contract.
     """
     response_format = data.get("response_format")
     if response_format is None:
@@ -140,6 +140,12 @@ def _validate_response_format(data):
             raise AgentProtocolError("response_format type=text accepts no extra fields")
         return
     if kind == "json_object":
+        if supports_json_object:
+            if len(response_format) != 1:
+                raise AgentProtocolError(
+                    "response_format type=json_object accepts no extra fields"
+                )
+            return
         raise AgentProtocolError(
             "response_format type=json_object is unsupported: constrained decoding is not available"
         )
@@ -236,7 +242,13 @@ def _hoist_system_messages(messages, parser):
 _THINKING_SWITCH_VARS = frozenset({"enable_thinking", "thinking"})
 
 
-def prepare_agent_request(data, parser="none", template_variables=None):
+def prepare_agent_request(
+    data,
+    parser="none",
+    template_variables=None,
+    *,
+    supports_json_object=False,
+):
     """Validate before SSE headers or GPU submission; preserve caller data."""
     data = copy.deepcopy(data)
     if not isinstance(data.get("messages", []), list):
@@ -254,7 +266,7 @@ def prepare_agent_request(data, parser="none", template_variables=None):
         raise AgentProtocolError("include_usage must be boolean")
     if not isinstance(data.get("parallel_tool_calls", True), bool):
         raise AgentProtocolError("parallel_tool_calls must be boolean")
-    _validate_response_format(data)
+    _validate_response_format(data, supports_json_object=supports_json_object)
     tools = data.get("tools")
     if tools is None:
         tools = []

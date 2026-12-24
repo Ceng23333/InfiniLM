@@ -52,6 +52,18 @@ def error_json(exc):
     }
 
 
+def validate_json_object_output(response_format, output_text):
+    """Validate the final text for the serial JSON response contract."""
+    if not isinstance(response_format, dict) or response_format.get("type") != "json_object":
+        return
+    try:
+        value = json.loads(output_text)
+    except (TypeError, ValueError, json.JSONDecodeError) as exc:
+        raise AgentProtocolError("constrained JSON output was not valid JSON") from exc
+    if not isinstance(value, dict):
+        raise AgentProtocolError("constrained JSON output must be an object")
+
+
 def chunk_json(
     id_, content=None, role=None, finish_reason=None, model: str = "unknown"
 ):
@@ -353,8 +365,16 @@ class InferenceServer:
             data["messages"] = data.get("messages", [])
 
             try:
+                engine_config = getattr(self.engine, "config", None)
                 data, schemas, choice = prepare_agent_request(
-                    data, self.tool_call_parser, self.template_variables
+                    data,
+                    self.tool_call_parser,
+                    self.template_variables,
+                    supports_json_object=(
+                        engine_config is not None
+                        and engine_config.device == "qy"
+                        and engine_config.cache_type == "static"
+                    ),
                 )
                 data["_agent_schemas"] = schemas
                 data["_agent_choice"] = choice
@@ -500,6 +520,7 @@ class InferenceServer:
         req = None
         _abort_reason = FinishReason.CANCELED
         parser = None
+        output_text = ""
 
         try:
             messages = data.get("messages", [])
@@ -552,6 +573,7 @@ class InferenceServer:
                     break
 
                 if token_output.token_text:
+                    output_text += token_output.token_text
                     events = (
                         parser.feed(token_output.token_text)
                         if parser
@@ -574,6 +596,7 @@ class InferenceServer:
                             last["choices"][0]["delta"] = delta
                             yield sse_json(last)
                         finish_reason = parser.finish_reason(finish_reason)
+                    validate_json_object_output(data.get("response_format"), output_text)
                     yield sse_json(
                         chunk_json(
                             request_id, finish_reason=finish_reason, model=self.model_id
@@ -702,6 +725,7 @@ class InferenceServer:
                     break
 
             output_text = output_text.strip()
+            validate_json_object_output(data.get("response_format"), output_text)
             finish_reason = self._convert_finish_reason(req.finish_reason)
 
             response = completion_json(
