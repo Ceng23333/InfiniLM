@@ -293,10 +293,9 @@ class ModelRunner:
             ):
                 raise ValueError("QY MiniCPM5 only supports greedy sampling")
             if self.model_engine.paged:
-                decode_count = scheduler_output.num_decode_requests
                 allowlists = [
                     self._qy_constraint_allowlist(req)
-                    for req in requests[:decode_count]
+                    for req in requests
                 ]
                 allowed_token_ids = allowlists if any(
                     allowlist is not None for allowlist in allowlists

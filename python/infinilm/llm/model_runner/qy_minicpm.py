@@ -438,8 +438,10 @@ class QyMiniCPM:
         )
 
     def predict_paged(self, output, *, allowed_token_ids=None):
-        if allowed_token_ids is not None and len(allowed_token_ids) != output.num_decode_requests:
-            raise ValueError("QY paged constraint masks must match decode requests")
+        if allowed_token_ids is not None and len(allowed_token_ids) != len(
+            output.scheduled_requests
+        ):
+            raise ValueError("QY paged constraint masks must match scheduled requests")
         decode, prompts = plan_paged(
             output, self.num_blocks, self.capacity, self.row_count
         )
@@ -449,6 +451,15 @@ class QyMiniCPM:
             self.noncontiguous_steps += 1
         result = []
         if decode.tokens:
+            decode_masks = (
+                allowed_token_ids[: output.num_decode_requests]
+                if allowed_token_ids is not None
+                else None
+            )
+            if decode_masks is not None and not any(
+                mask is not None for mask in decode_masks
+            ):
+                decode_masks = None
             result.extend(
                 self._dispatch(
                     decode.tokens,
@@ -456,13 +467,28 @@ class QyMiniCPM:
                     decode.tables,
                     decode.slots,
                     False,
-                    allowed_token_ids=allowed_token_ids,
+                    allowed_token_ids=decode_masks,
                 )
             )
         # The scheduler discards intermediate prompt predictions and resumes
         # those requests at their newly committed token boundaries.
-        for p in prompts:
-            result.extend(self._dispatch(p.tokens, p.starts, p.tables, p.slots, True))
+        for index, p in enumerate(prompts):
+            prompt_masks = None
+            if allowed_token_ids is not None:
+                mask = allowed_token_ids[output.num_decode_requests + index]
+                request = output.scheduled_requests[output.num_decode_requests + index]
+                if mask is not None and not request.chunked_prefill_pending:
+                    prompt_masks = [mask]
+            result.extend(
+                self._dispatch(
+                    p.tokens,
+                    p.starts,
+                    p.tables,
+                    p.slots,
+                    True,
+                    allowed_token_ids=prompt_masks,
+                )
+            )
         return result
 
     def _dispatch(
