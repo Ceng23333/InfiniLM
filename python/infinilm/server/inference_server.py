@@ -373,7 +373,6 @@ class InferenceServer:
                     supports_json_object=(
                         engine_config is not None
                         and engine_config.device == "qy"
-                        and engine_config.cache_type == "static"
                     ),
                 )
                 data["_agent_schemas"] = schemas
