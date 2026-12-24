@@ -437,7 +437,9 @@ class QyMiniCPM:
             allowed_token_ids=allowed_token_ids,
         )
 
-    def predict_paged(self, output):
+    def predict_paged(self, output, *, allowed_token_ids=None):
+        if allowed_token_ids is not None and len(allowed_token_ids) != output.num_decode_requests:
+            raise ValueError("QY paged constraint masks must match decode requests")
         decode, prompts = plan_paged(
             output, self.num_blocks, self.capacity, self.row_count
         )
@@ -449,7 +451,12 @@ class QyMiniCPM:
         if decode.tokens:
             result.extend(
                 self._dispatch(
-                    decode.tokens, decode.starts, decode.tables, decode.slots, False
+                    decode.tokens,
+                    decode.starts,
+                    decode.tables,
+                    decode.slots,
+                    False,
+                    allowed_token_ids=allowed_token_ids,
                 )
             )
         # The scheduler discards intermediate prompt predictions and resumes

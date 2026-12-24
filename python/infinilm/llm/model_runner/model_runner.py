@@ -293,7 +293,18 @@ class ModelRunner:
             ):
                 raise ValueError("QY MiniCPM5 only supports greedy sampling")
             if self.model_engine.paged:
-                return self.model_engine.predict_paged(scheduler_output)
+                decode_count = scheduler_output.num_decode_requests
+                allowlists = [
+                    self._qy_constraint_allowlist(req)
+                    for req in requests[:decode_count]
+                ]
+                allowed_token_ids = allowlists if any(
+                    allowlist is not None for allowlist in allowlists
+                ) else None
+                return self.model_engine.predict_paged(
+                    scheduler_output,
+                    allowed_token_ids=allowed_token_ids,
+                )
             allowlists = [self._qy_constraint_allowlist(req) for req in requests]
             allowed_token_ids = allowlists if any(
                 allowlist is not None for allowlist in allowlists
@@ -390,8 +401,6 @@ class ModelRunner:
             raise ConstraintError("response_format must be an object")
         if response_format.get("type") == "text":
             return None
-        if self.model_engine.paged:
-            raise ValueError("QY strict JSON currently requires serial cache")
         if self._qy_constraint_runtime is None:
             raise RuntimeError("QY tokenizer is unavailable for strict JSON")
         state = getattr(req, "_qy_constraint_state", None)
