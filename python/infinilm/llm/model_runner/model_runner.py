@@ -292,10 +292,9 @@ class ModelRunner:
             if self.model_engine.paged:
                 return self.model_engine.predict_paged(scheduler_output)
             allowlists = [self._qy_constraint_allowlist(req) for req in requests]
-            constrained = [allowlist for allowlist in allowlists if allowlist is not None]
-            if constrained and len(requests) != 1:
-                raise ValueError("QY strict JSON requires one serial-cache request at a time")
-            allowed_token_ids = constrained[0] if constrained else None
+            allowed_token_ids = allowlists if any(
+                allowlist is not None for allowlist in allowlists
+            ) else None
             if scheduler_output.is_prefill:
                 (req,) = requests
                 start = scheduler_output.prefix_hit_len

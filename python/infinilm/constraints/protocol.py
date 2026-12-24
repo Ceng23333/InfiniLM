@@ -82,11 +82,23 @@ def mask_logits(logits, allowed_token_ids: Iterable[int]):
     """
     import torch
 
-    allowed = tuple(dict.fromkeys(int(token_id) for token_id in allowed_token_ids))
-    if not allowed:
-        raise ConstraintError("constraint produced no allowed tokens")
     if getattr(logits, "ndim", None) not in (1, 2):
         raise ValueError("mask_logits expects one or more logits vectors")
+    values = tuple(allowed_token_ids)
+    if logits.ndim == 2 and any(value is None or not isinstance(value, int) for value in values):
+        if len(values) != logits.shape[0]:
+            raise ValueError("per-row allow-list count must match logits rows")
+        rows = []
+        for row, row_allowed in zip(logits, values):
+            rows.append(
+                row
+                if row_allowed is None
+                else mask_logits(row, row_allowed)
+            )
+        return torch.stack(rows)
+    allowed = tuple(dict.fromkeys(int(token_id) for token_id in values))
+    if not allowed:
+        raise ConstraintError("constraint produced no allowed tokens")
     vocabulary_size = logits.shape[-1]
     valid = [token_id for token_id in allowed if 0 <= token_id < vocabulary_size]
     if not valid:
