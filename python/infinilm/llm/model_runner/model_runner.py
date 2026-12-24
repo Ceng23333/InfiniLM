@@ -85,10 +85,13 @@ class ModelRunner:
             self.pipeline_control = self.kv_connector = self.speculative_runner = None
             self.processor = MiniCPM5Processor(config.model_path) if initialize_processor else None
             self.model_engine = QyMiniCPM(config)
+            eos_token_ids = self.model_engine.eos_token_id
+            if isinstance(eos_token_ids, int):
+                eos_token_ids = [eos_token_ids]
             self._qy_constraint_runtime = (
                 JsonConstraintRuntime(
                     self.processor.get_tokenizer(),
-                    [self.model_engine.eos_token_id],
+                    eos_token_ids,
                 )
                 if self.processor is not None
                 else None
